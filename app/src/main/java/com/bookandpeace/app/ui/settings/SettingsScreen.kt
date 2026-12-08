@@ -60,6 +60,7 @@ import com.bookandpeace.app.data.ai.ShareToGeminiHelper
 import com.bookandpeace.app.data.local.AppSettings
 import com.bookandpeace.app.data.local.TtsEngineType
 import com.bookandpeace.app.ui.reader.EyeCareColorSwatchRow
+import com.bookandpeace.app.ui.reader.ReadingModeCardsRow
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -158,6 +159,21 @@ fun SettingsScreen(container: AppContainer) {
                             onCheckedChange = { on -> scope.launch { container.userPreferences.setEyeRestReminder(on) } }
                         )
                     }
+                }
+            }
+
+            item { HorizontalDivider() }
+
+            // Section 1B: Reading Scroll Mode (2 modes)
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Chế độ đọc sách (2 kiểu)", style = MaterialTheme.typography.titleMedium)
+                    ReadingModeCardsRow(
+                        selectedMode = settings.readingScrollMode,
+                        onSelect = { mode ->
+                            scope.launch { container.userPreferences.setReadingScrollMode(mode) }
+                        }
+                    )
                 }
             }
 

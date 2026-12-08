@@ -10,7 +10,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +55,8 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.RemoveRedEye
+import androidx.compose.material.icons.filled.SwipeVertical
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.WaterDrop
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.CircularProgressIndicator
@@ -85,6 +86,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -104,13 +106,17 @@ import com.bookandpeace.app.data.local.AmbientSoundMode
 import com.bookandpeace.app.data.local.AppSettings
 import com.bookandpeace.app.data.local.BookSourceType
 import com.bookandpeace.app.data.local.ChapterEntity
+import com.bookandpeace.app.data.local.ChapterHeader
 import com.bookandpeace.app.data.local.PageTurnStyle
 import com.bookandpeace.app.data.local.ReaderThemeMode
+import com.bookandpeace.app.data.local.ReadingScrollMode
 import com.bookandpeace.app.data.parser.EpubParser
 import com.bookandpeace.app.ui.theme.ReaderPalette
 import com.bookandpeace.app.ui.theme.readerPaletteFor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -121,6 +127,15 @@ private sealed class ReaderBlock {
     data class Paragraph(val text: String) : ReaderBlock()
     data class InlineImage(val filePath: String) : ReaderBlock()
 }
+
+private data class FeedBlockItem(
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val blockIndexInChapter: Int,
+    val totalBlocksInChapter: Int,
+    val block: ReaderBlock,
+    val isChapterStart: Boolean
+)
 
 private fun parseChapterBlocks(chapter: ChapterEntity): List<ReaderBlock> {
     val result = mutableListOf<ReaderBlock>()
@@ -233,15 +248,22 @@ fun ReaderScreen(
     var initializedProgress by remember(bookId) { mutableStateOf(false) }
     var currentChapter by remember(bookId) { mutableStateOf<ChapterEntity?>(null) }
 
-    // Page tracking for both Text Paginated and PDF modes
+    // Page & vertical-feed tracking for both Text and PDF modes
     var textCurrentPage by remember(bookId) { mutableIntStateOf(0) }
     var textTotalPages by remember(bookId) { mutableIntStateOf(1) }
     var pendingPageTarget by remember(bookId) { mutableIntStateOf(0) } // -1 means jump to last page of chapter
     var pendingScrubPage by remember(bookId) { mutableStateOf<Int?>(null) }
+    var scrollChapterFraction by remember(bookId) { mutableFloatStateOf(0.05f) }
+    var feedJumpSession by remember(bookId) { mutableIntStateOf(0) }
+    var feedInitialBlockIndex by remember(bookId) { mutableIntStateOf(0) }
 
     var pdfCurrentPage by remember(bookId) { mutableIntStateOf(0) }
     var pdfTotalPages by remember(bookId) { mutableIntStateOf(0) }
     var pdfZoomScale by remember(bookId) { mutableFloatStateOf(1f) }
+    var pendingPdfVerticalPage by remember(bookId) { mutableStateOf<Int?>(null) }
+
+    var lastAppliedScrollMode by remember(bookId) { mutableStateOf<ReadingScrollMode?>(null) }
+    var saveProgressJob by remember(bookId) { mutableStateOf<Job?>(null) }
 
     // Clean immersive default: start reading immediately without bars blocking the page
     var barsVisible by remember(bookId) { mutableStateOf(false) }
@@ -250,9 +272,9 @@ fun ReaderScreen(
     var showDisplaySheet by remember { mutableStateOf(false) }
     var showSoundSheet by remember { mutableStateOf(false) }
 
-    // Auto-dismiss subtle tap-zone guide after 3 seconds
-    LaunchedEffect(bookId) {
-        delay(3200L)
+    // Auto-dismiss subtle reading-mode guide after 3 seconds
+    LaunchedEffect(bookId, settings.readingScrollMode) {
+        delay(3000L)
         showTapGuide = false
     }
 
@@ -263,6 +285,8 @@ fun ReaderScreen(
                 pdfCurrentPage = loadedBook.currentScrollOffset.coerceAtLeast(0)
             } else {
                 pendingPageTarget = loadedBook.currentScrollOffset.coerceAtLeast(0)
+                feedInitialBlockIndex = loadedBook.currentScrollOffset.coerceAtLeast(0)
+                feedJumpSession++
             }
             if (chapterHeaders.isNotEmpty()) {
                 currentChapterIndex = loadedBook.currentChapterIndex.coerceIn(0, chapterHeaders.lastIndex)
@@ -309,12 +333,15 @@ fun ReaderScreen(
         pageCount = { pdfPageCount.coerceAtLeast(1) }
     )
 
-    // Sync initial PDF page when book progress loads
+    // Sync initial PDF page when book progress loads (works for both Tap-Right and Vertical Feed)
     LaunchedEffect(initializedProgress, pdfEngine) {
         if (initializedProgress && pdfEngine != null && pdfEngine.pageCount > 0) {
             val target = pdfCurrentPage.coerceIn(0, pdfEngine.pageCount - 1)
             if (pdfPagerState.currentPage != target) {
                 pdfPagerState.scrollToPage(target)
+            }
+            if (settings.readingScrollMode == ReadingScrollMode.VERTICAL_FEED) {
+                pendingPdfVerticalPage = target
             }
         }
     }
@@ -359,12 +386,63 @@ fun ReaderScreen(
         }
     }
 
+    // Preserve exact reading spot smoothly when user switches between Mode 1 (Tap Right) & Mode 2 (Vertical Feed)
+    LaunchedEffect(settings.readingScrollMode, initializedProgress) {
+        if (!initializedProgress) return@LaunchedEffect
+        val previous = lastAppliedScrollMode
+        val current = settings.readingScrollMode
+        if (previous != null && previous != current) {
+            if (useVisualPdfMode) {
+                if (current == ReadingScrollMode.VERTICAL_FEED) {
+                    pendingPdfVerticalPage = pdfCurrentPage
+                } else {
+                    val target = pdfCurrentPage.coerceIn(0, (pdfPagerState.pageCount - 1).coerceAtLeast(0))
+                    if (pdfPagerState.currentPage != target) {
+                        pdfPagerState.scrollToPage(target)
+                    }
+                }
+            } else {
+                if (current == ReadingScrollMode.VERTICAL_FEED) {
+                    val approxBlock = if (blocks.isNotEmpty() && textTotalPages > 0) {
+                        ((textCurrentPage.toFloat() / textTotalPages.toFloat()) * blocks.size)
+                            .roundToInt()
+                            .coerceIn(0, (blocks.size - 1).coerceAtLeast(0))
+                    } else 0
+                    feedInitialBlockIndex = approxBlock
+                    feedJumpSession++
+                } else {
+                    val approxPage = (scrollChapterFraction * textTotalPages.coerceAtLeast(1))
+                        .roundToInt()
+                        .coerceIn(0, (textTotalPages - 1).coerceAtLeast(0))
+                    pendingPageTarget = approxPage
+                }
+            }
+            showTapGuide = true
+        }
+        lastAppliedScrollMode = current
+    }
+
+    fun switchReadingMode(mode: ReadingScrollMode) {
+        if (settings.readingScrollMode == mode) return
+        haptics.onUiTick()
+        scope.launch { container.userPreferences.setReadingScrollMode(mode) }
+    }
+
+    fun jumpToChapterExplicitly(targetIndex: Int, openAtLastPage: Boolean = false) {
+        if (chapterHeaders.isEmpty()) return
+        val clamped = targetIndex.coerceIn(0, chapterHeaders.lastIndex)
+        pendingPageTarget = if (openAtLastPage) -1 else 0
+        feedInitialBlockIndex = 0
+        scrollChapterFraction = 0.02f
+        currentChapterIndex = clamped
+        feedJumpSession++
+    }
+
     fun goToPrevChapter(openAtLastPage: Boolean) {
         if (currentChapterIndex > 0) {
             haptics.onChapterBoundary()
             soundEngine.playChapterTurn()
-            pendingPageTarget = if (openAtLastPage) -1 else 0
-            currentChapterIndex--
+            jumpToChapterExplicitly(currentChapterIndex - 1, openAtLastPage = openAtLastPage)
         } else {
             haptics.onBookBoundary()
         }
@@ -374,19 +452,20 @@ fun ReaderScreen(
         if (currentChapterIndex < chapterHeaders.lastIndex) {
             haptics.onChapterBoundary()
             soundEngine.playChapterTurn()
-            pendingPageTarget = 0
-            currentChapterIndex++
+            jumpToChapterExplicitly(currentChapterIndex + 1, openAtLastPage = false)
         } else {
             haptics.onBookBoundary()
         }
     }
 
-    fun saveTextProgress(chapterIdx: Int, pageIdx: Int) {
-        scope.launch(Dispatchers.IO) {
+    fun saveTextProgress(chapterIdx: Int, offsetIdx: Int, debounced: Boolean = false) {
+        saveProgressJob?.cancel()
+        saveProgressJob = scope.launch(Dispatchers.IO) {
+            if (debounced) delay(350L)
             container.bookRepository.bookDao.updateReadingProgress(
                 bookId = bookId,
                 chapterIndex = chapterIdx,
-                scrollOffset = pageIdx,
+                scrollOffset = offsetIdx,
                 timestamp = System.currentTimeMillis()
             )
         }
@@ -400,6 +479,7 @@ fun ReaderScreen(
         chapterHeaders.size,
         textCurrentPage,
         textTotalPages,
+        scrollChapterFraction,
         settings.readerPaginatedMode
     ) {
         if (useVisualPdfMode && pdfTotalPages > 0) {
@@ -408,7 +488,9 @@ fun ReaderScreen(
             val chapterShare = 1f / chapterHeaders.size.toFloat()
             val intraChapter = if (settings.readerPaginatedMode && textTotalPages > 0) {
                 (textCurrentPage + 1).toFloat() / textTotalPages.toFloat()
-            } else 1f
+            } else {
+                scrollChapterFraction.coerceIn(0.02f, 1f)
+            }
             ((currentChapterIndex + intraChapter) * chapterShare).coerceIn(0f, 1f)
         } else 0f
     }
@@ -428,11 +510,14 @@ fun ReaderScreen(
                 currentPage = pdfCurrentPage,
                 pagerState = pdfPagerState,
                 themeMode = settings.readerTheme,
+                scrollMode = settings.readingScrollMode,
                 pageTurnStyle = settings.readerPageTurnStyle,
                 palette = palette,
                 haptics = haptics,
                 soundEngine = soundEngine,
                 zoomScale = pdfZoomScale,
+                pendingVerticalScrollPage = pendingPdfVerticalPage,
+                onVerticalScrollConsumed = { pendingPdfVerticalPage = null },
                 onInteractionStart = {
                     showTapGuide = false
                     if (barsVisible) barsVisible = false
@@ -505,64 +590,82 @@ fun ReaderScreen(
                 }
             )
         } else {
-            val loadedChapter = currentChapter
-            if (loadedChapter == null || blocks.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.size(28.dp), color = palette.accent)
-                }
-            } else if (settings.readerPaginatedMode && pages.isNotEmpty()) {
-                PaginatedBookCanvas(
-                    chapterId = loadedChapter.id,
-                    pages = pages,
-                    pendingPageTarget = pendingPageTarget,
-                    pendingScrubPage = pendingScrubPage,
-                    settings = settings,
-                    palette = palette,
-                    haptics = haptics,
-                    soundEngine = soundEngine,
-                    onInteractionStart = {
-                        showTapGuide = false
-                        if (barsVisible) barsVisible = false
-                    },
-                    onPageResolved = { resolvedPage ->
-                        textCurrentPage = resolvedPage
-                        textTotalPages = pages.size
-                        pendingPageTarget = resolvedPage
-                        pendingScrubPage = null
-                        saveTextProgress(currentChapterIndex, resolvedPage)
-                    },
-                    onBoundaryPrevChapter = { goToPrevChapter(openAtLastPage = true) },
-                    onBoundaryNextChapter = { goToNextChapter() },
-                    onTapCenter = {
-                        showTapGuide = false
-                        haptics.onUiTick()
-                        barsVisible = !barsVisible
+            if (settings.readingScrollMode == ReadingScrollMode.VERTICAL_FEED) {
+                if (chapterHeaders.isEmpty() || !initializedProgress) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = palette.accent)
                     }
-                )
+                } else {
+                    VerticalFeedTextCanvas(
+                        bookId = bookId,
+                        bookTitle = book?.title.orEmpty(),
+                        chapterHeaders = chapterHeaders,
+                        startChapterIndex = currentChapterIndex,
+                        initialBlockIndex = feedInitialBlockIndex,
+                        jumpSessionKey = feedJumpSession,
+                        chapterLoader = { idx ->
+                            container.bookRepository.chapterDao.getChapter(bookId, idx)
+                        },
+                        settings = settings,
+                        palette = palette,
+                        onInteractionStart = {
+                            showTapGuide = false
+                            if (barsVisible) barsVisible = false
+                        },
+                        onTapToggleMenu = {
+                            showTapGuide = false
+                            haptics.onUiTick()
+                            barsVisible = !barsVisible
+                        },
+                        onProgressChanged = { chIdx, blockIdx, fraction ->
+                            if (currentChapterIndex != chIdx) {
+                                currentChapterIndex = chIdx
+                            }
+                            scrollChapterFraction = fraction
+                            saveTextProgress(chIdx, blockIdx, debounced = true)
+                        },
+                        onJumpToPrevChapter = { prevIdx ->
+                            haptics.onChapterBoundary()
+                            jumpToChapterExplicitly(prevIdx, openAtLastPage = false)
+                        }
+                    )
+                }
             } else {
-                ScrollBookCanvas(
-                    chapterId = loadedChapter.id,
-                    blocks = blocks,
-                    settings = settings,
-                    palette = palette,
-                    onTapLeft = {
-                        showTapGuide = false
-                        if (barsVisible) barsVisible = false
-                        haptics.onPageLift()
-                    },
-                    onTapCenter = {
-                        showTapGuide = false
-                        haptics.onUiTick()
-                        barsVisible = !barsVisible
-                    },
-                    onTapRight = {
-                        showTapGuide = false
-                        if (barsVisible) barsVisible = false
-                        haptics.onPageLift()
-                    },
-                    onBoundaryPrevChapter = { goToPrevChapter(openAtLastPage = false) },
-                    onBoundaryNextChapter = { goToNextChapter() }
-                )
+                val loadedChapter = currentChapter
+                if (loadedChapter == null || blocks.isEmpty() || pages.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = palette.accent)
+                    }
+                } else {
+                    PaginatedBookCanvas(
+                        chapterId = loadedChapter.id,
+                        pages = pages,
+                        pendingPageTarget = pendingPageTarget,
+                        pendingScrubPage = pendingScrubPage,
+                        settings = settings,
+                        palette = palette,
+                        haptics = haptics,
+                        soundEngine = soundEngine,
+                        onInteractionStart = {
+                            showTapGuide = false
+                            if (barsVisible) barsVisible = false
+                        },
+                        onPageResolved = { resolvedPage ->
+                            textCurrentPage = resolvedPage
+                            textTotalPages = pages.size
+                            pendingPageTarget = resolvedPage
+                            pendingScrubPage = null
+                            saveTextProgress(currentChapterIndex, resolvedPage, debounced = false)
+                        },
+                        onBoundaryPrevChapter = { goToPrevChapter(openAtLastPage = true) },
+                        onBoundaryNextChapter = { goToNextChapter() },
+                        onTapCenter = {
+                            showTapGuide = false
+                            haptics.onUiTick()
+                            barsVisible = !barsVisible
+                        }
+                    )
+                }
             }
         }
 
@@ -585,14 +688,16 @@ fun ReaderScreen(
                     val leftLabel = if (useVisualPdfMode) {
                         book?.title.orEmpty()
                     } else {
-                        currentChapter?.title ?: "Chương ${currentChapterIndex + 1}"
+                        chapterHeaders.getOrNull(currentChapterIndex)?.title
+                            ?: currentChapter?.title
+                            ?: "Chương ${currentChapterIndex + 1}"
                     }
                     val rightLabel = if (useVisualPdfMode && pdfTotalPages > 0) {
                         "Trang ${pdfCurrentPage + 1}/$pdfTotalPages  •  ${(progressFraction * 100).roundToInt()}%"
                     } else if (settings.readerPaginatedMode) {
                         "Trang ${textCurrentPage + 1}/$textTotalPages  •  ${(progressFraction * 100).roundToInt()}%"
                     } else {
-                        "Chương ${currentChapterIndex + 1}/${chapterHeaders.size.coerceAtLeast(1)}"
+                        "Chương ${currentChapterIndex + 1}/${chapterHeaders.size.coerceAtLeast(1)}  •  ${(progressFraction * 100).roundToInt()}%"
                     }
                     Text(
                         text = leftLabel,
@@ -622,7 +727,7 @@ fun ReaderScreen(
         }
 
         // =========================================================================
-        // SUBTLE ONE-TIME TAP-ZONE GUIDE PILL (Non-blocking, auto-fades out)
+        // SUBTLE ONE-TIME READING-MODE GUIDE PILL (Non-blocking, auto-fades out)
         // =========================================================================
         AnimatedVisibility(
             visible = showTapGuide && !barsVisible,
@@ -639,8 +744,14 @@ fun ReaderScreen(
                 border = BorderStroke(1.dp, palette.outline.copy(alpha = 0.5f)),
                 shadowElevation = 2.dp
             ) {
+                val guideText = when (settings.readingScrollMode) {
+                    ReadingScrollMode.TAP_RIGHT_PAGE ->
+                        "◀ Chạm trái: Lật lại   •   Giữa: Menu   •   Chạm phải: Lật tiếp ▶"
+                    ReadingScrollMode.VERTICAL_FEED ->
+                        "↑ Lướt từ dưới lên để đọc liên tục   •   Chạm màn hình: Menu"
+                }
                 Text(
-                    text = "◀ Chạm trái: Lật lại   •   Giữa: Menu   •   Chạm phải: Lật tiếp ▶",
+                    text = guideText,
                     style = MaterialTheme.typography.labelSmall,
                     color = palette.text,
                     textAlign = TextAlign.Center,
@@ -841,7 +952,11 @@ fun ReaderScreen(
                                 onValueChange = { sliderVal = it.roundToInt().coerceIn(0, pdfTotalPages - 1) },
                                 onValueChangeFinished = {
                                     pdfCurrentPage = sliderVal
-                                    scope.launch { pdfPagerState.scrollToPage(sliderVal) }
+                                    if (settings.readingScrollMode == ReadingScrollMode.VERTICAL_FEED) {
+                                        pendingPdfVerticalPage = sliderVal
+                                    } else {
+                                        scope.launch { pdfPagerState.scrollToPage(sliderVal) }
+                                    }
                                 },
                                 valueRange = 0f..(pdfTotalPages - 1).toFloat(),
                                 colors = SliderDefaults.colors(
@@ -871,7 +986,9 @@ fun ReaderScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = currentChapter?.title ?: "Chương ${currentChapterIndex + 1}",
+                                    text = chapterHeaders.getOrNull(currentChapterIndex)?.title
+                                        ?: currentChapter?.title
+                                        ?: "Chương ${currentChapterIndex + 1}",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = palette.text,
                                     maxLines = 1,
@@ -915,6 +1032,13 @@ fun ReaderScreen(
                             )
                         }
                     }
+
+                    // 1-Tap 2-Mode Switcher: Mode 1 (Tap Right) vs Mode 2 (Vertical Newsfeed)
+                    ReadingModeSegmentedBar(
+                        selectedMode = settings.readingScrollMode,
+                        palette = palette,
+                        onSelect = { mode -> switchReadingMode(mode) }
+                    )
 
                     HorizontalDivider(color = palette.outline.copy(alpha = 0.25f))
 
@@ -985,7 +1109,7 @@ fun ReaderScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = if (barsVisible) 180.dp else 36.dp)
+                .padding(bottom = if (barsVisible) 220.dp else 36.dp)
         )
     }
 
@@ -1013,8 +1137,7 @@ fun ReaderScreen(
                                     else androidx.compose.ui.graphics.Color.Transparent
                                 )
                                 .clickable {
-                                    pendingPageTarget = 0
-                                    currentChapterIndex = idx
+                                    jumpToChapterExplicitly(idx, openAtLastPage = false)
                                     showTocSheet = false
                                     barsVisible = false
                                 }
@@ -1041,8 +1164,7 @@ fun ReaderScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        pendingPageTarget = 0
-                                        currentChapterIndex = bm.chapterIndex.coerceIn(0, chapterHeaders.lastIndex)
+                                        jumpToChapterExplicitly(bm.chapterIndex, openAtLastPage = false)
                                         showTocSheet = false
                                         barsVisible = false
                                     }
@@ -1090,26 +1212,35 @@ fun ReaderScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-                // Page-turn animation & Tactile Haptics (available for both Text & PDF!)
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Hiệu ứng lật trang sách", style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PageTurnStyle.entries.forEach { style ->
-                            FilterChip(
-                                selected = settings.readerPageTurnStyle == style,
-                                onClick = {
-                                    haptics.onPageSettle()
-                                    scope.launch { container.userPreferences.setReaderPageTurnStyle(style) }
-                                },
-                                label = {
-                                    Text(
-                                        if (style == PageTurnStyle.REALISTIC_BOOK) "Lật góc giấy (Sách thật)"
-                                        else "Trượt êm"
-                                    )
-                                }
-                            )
+                // 2. Reading Mode Selector (Works for BOTH Text & PDF!)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Chế độ đọc (2 kiểu)", style = MaterialTheme.typography.titleSmall)
+                    ReadingModeCardsRow(
+                        selectedMode = settings.readingScrollMode,
+                        onSelect = { mode -> switchReadingMode(mode) }
+                    )
+
+                    if (settings.readingScrollMode == ReadingScrollMode.TAP_RIGHT_PAGE) {
+                        Text("Hiệu ứng khi bấm lật trang", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            PageTurnStyle.entries.forEach { style ->
+                                FilterChip(
+                                    selected = settings.readerPageTurnStyle == style,
+                                    onClick = {
+                                        haptics.onPageSettle()
+                                        scope.launch { container.userPreferences.setReaderPageTurnStyle(style) }
+                                    },
+                                    label = {
+                                        Text(
+                                            if (style == PageTurnStyle.REALISTIC_BOOK) "Lật góc giấy (Sách thật)"
+                                            else "Trượt êm"
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1139,7 +1270,7 @@ fun ReaderScreen(
                 if (!useVisualPdfMode) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-                    // 2. Easy A- / A+ Font Size Stepper
+                    // 3. Easy A- / A+ Font Size Stepper
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1184,27 +1315,6 @@ fun ReaderScreen(
                             ) {
                                 Text("A+", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                             }
-                        }
-                    }
-
-                    // 3. Reading Mode (Paginated vs Vertical Scroll)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Kiểu lật trang (chạm trái/phải luôn hoạt động)", style = MaterialTheme.typography.labelLarge)
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            FilterChip(
-                                selected = settings.readerPaginatedMode,
-                                onClick = {
-                                    scope.launch { container.userPreferences.setReaderPaginatedMode(true) }
-                                },
-                                label = { Text("Lật trang ngang (Kindle)") }
-                            )
-                            FilterChip(
-                                selected = !settings.readerPaginatedMode,
-                                onClick = {
-                                    scope.launch { container.userPreferences.setReaderPaginatedMode(false) }
-                                },
-                                label = { Text("Cuộn dọc liên tục") }
-                            )
                         }
                     }
 
@@ -1626,7 +1736,7 @@ private fun PaginatedBookCanvas(
                             detectTapGestures { offset ->
                                 val width = size.width.toFloat().coerceAtLeast(1f)
                                 when {
-                                    offset.x < width * 0.35f -> {
+                                    offset.x < width * 0.32f -> {
                                         onInteractionStart()
                                         if (pagerState.currentPage > 0) {
                                             haptics.onPageLift()
@@ -1642,7 +1752,7 @@ private fun PaginatedBookCanvas(
                                         }
                                     }
 
-                                    offset.x > width * 0.65f -> {
+                                    offset.x > width * 0.62f -> {
                                         onInteractionStart()
                                         if (pagerState.currentPage < pages.lastIndex) {
                                             haptics.onPageLift()
@@ -1680,24 +1790,132 @@ private fun PaginatedBookCanvas(
     }
 }
 
+/**
+ * Mode 2 for Text/EPUB books: Continuous bottom-to-top vertical feed scrolling like Facebook Newsfeed.
+ * Automatically streams consecutive chapters seamlessly as the reader swipes upward, with zero dead-end stops.
+ */
 @Composable
-private fun ScrollBookCanvas(
-    chapterId: Long,
-    blocks: List<ReaderBlock>,
+private fun VerticalFeedTextCanvas(
+    bookId: Long,
+    bookTitle: String,
+    chapterHeaders: List<ChapterHeader>,
+    startChapterIndex: Int,
+    initialBlockIndex: Int,
+    jumpSessionKey: Int,
+    chapterLoader: suspend (Int) -> ChapterEntity?,
     settings: AppSettings,
     palette: ReaderPalette,
-    onTapLeft: () -> Unit,
-    onTapCenter: () -> Unit,
-    onTapRight: () -> Unit,
-    onBoundaryPrevChapter: () -> Unit,
-    onBoundaryNextChapter: () -> Unit
+    onInteractionStart: () -> Unit,
+    onTapToggleMenu: () -> Unit,
+    onProgressChanged: (chapterIndex: Int, blockIndexInChapter: Int, chapterFraction: Float) -> Unit,
+    onJumpToPrevChapter: (prevChapterIndex: Int) -> Unit
 ) {
     val fontFamily = if (settings.readerUseSerif) FontFamily.Serif else FontFamily.SansSerif
     val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(chapterId) {
-        listState.scrollToItem(0)
+    var loadedStartChapter by remember(bookId, jumpSessionKey) { mutableIntStateOf(startChapterIndex) }
+    var loadedEndChapter by remember(bookId, jumpSessionKey) { mutableIntStateOf(startChapterIndex) }
+    var feedItems by remember(bookId, jumpSessionKey) { mutableStateOf<List<FeedBlockItem>>(emptyList()) }
+    var isInitialLoading by remember(bookId, jumpSessionKey) { mutableStateOf(true) }
+    var isLoadingNextChapter by remember(bookId, jumpSessionKey) { mutableStateOf(false) }
+
+    suspend fun loadChapterFeedItems(chIdx: Int): List<FeedBlockItem> {
+        val ch = withContext(Dispatchers.IO) { chapterLoader(chIdx) } ?: return emptyList()
+        val parsed = withContext(Dispatchers.Default) { parseChapterBlocks(ch) }
+        if (parsed.isEmpty()) return emptyList()
+        return parsed.mapIndexed { idx, block ->
+            FeedBlockItem(
+                chapterIndex = chIdx,
+                chapterTitle = ch.title,
+                blockIndexInChapter = idx,
+                totalBlocksInChapter = parsed.size,
+                block = block,
+                isChapterStart = idx == 0
+            )
+        }
+    }
+
+    // Load starting chapter + immediately prefetch the next chapter so upward swiping feels endless
+    LaunchedEffect(bookId, jumpSessionKey, chapterHeaders.size) {
+        if (chapterHeaders.isEmpty()) return@LaunchedEffect
+        isInitialLoading = true
+        val startIdx = startChapterIndex.coerceIn(0, chapterHeaders.lastIndex)
+        val initialItems = loadChapterFeedItems(startIdx)
+        loadedStartChapter = startIdx
+        loadedEndChapter = startIdx
+        feedItems = initialItems
+        isInitialLoading = false
+
+        val headerOffset = if (startIdx > 0) 1 else 0
+        val targetBlock = initialBlockIndex.coerceIn(0, (initialItems.size - 1).coerceAtLeast(0))
+        listState.scrollToItem(headerOffset + targetBlock)
+
+        // Prefetch the very next chapter quietly in the background
+        if (startIdx + 1 <= chapterHeaders.lastIndex) {
+            val nextItems = loadChapterFeedItems(startIdx + 1)
+            if (nextItems.isNotEmpty()) {
+                feedItems = initialItems + nextItems
+                loadedEndChapter = startIdx + 1
+            }
+        }
+    }
+
+    // Auto-hide floating bars as soon as the user starts swiping the feed
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress) {
+            onInteractionStart()
+        }
+    }
+
+    // Infinite-feed auto-loader: seamlessly append upcoming chapters as reader approaches bottom
+    LaunchedEffect(listState, loadedEndChapter, chapterHeaders.size, jumpSessionKey) {
+        if (chapterHeaders.isEmpty()) return@LaunchedEffect
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .distinctUntilChanged()
+            .collect { lastVisibleIdx ->
+                if (
+                    feedItems.isNotEmpty() &&
+                    !isLoadingNextChapter &&
+                    loadedEndChapter < chapterHeaders.lastIndex &&
+                    lastVisibleIdx >= feedItems.size - 10
+                ) {
+                    isLoadingNextChapter = true
+                    val nextIdx = loadedEndChapter + 1
+                    val nextItems = loadChapterFeedItems(nextIdx)
+                    if (nextItems.isNotEmpty()) {
+                        feedItems = feedItems + nextItems
+                    }
+                    loadedEndChapter = nextIdx
+                    isLoadingNextChapter = false
+                }
+            }
+    }
+
+    // Report live reading position (chapter + intra-chapter scroll fraction)
+    LaunchedEffect(listState, feedItems, loadedStartChapter) {
+        if (feedItems.isEmpty()) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstVisible ->
+                val headerOffset = if (loadedStartChapter > 0) 1 else 0
+                val itemIdx = (firstVisible - headerOffset).coerceIn(0, feedItems.lastIndex)
+                val item = feedItems.getOrNull(itemIdx) ?: return@collect
+                val fraction = ((item.blockIndexInChapter + 1).toFloat() / item.totalBlocksInChapter.coerceAtLeast(1).toFloat())
+                    .coerceIn(0.02f, 1f)
+                onProgressChanged(item.chapterIndex, item.blockIndexInChapter, fraction)
+            }
+    }
+
+    if (isInitialLoading && feedItems.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(palette.background),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp), color = palette.accent)
+        }
+        return
     }
 
     LazyColumn(
@@ -1707,51 +1925,241 @@ private fun ScrollBookCanvas(
             .background(palette.background)
             .statusBarsPadding()
             .navigationBarsPadding()
-            .pointerInput(chapterId) {
-                detectTapGestures { offset ->
-                    val width = size.width.toFloat().coerceAtLeast(1f)
-                    val pageStepPx = size.height * 0.80f
-                    when {
-                        offset.x < width * 0.35f -> {
-                            onTapLeft()
-                            if (!listState.canScrollBackward) {
-                                onBoundaryPrevChapter()
-                            } else {
-                                scope.launch { listState.animateScrollBy(-pageStepPx, tween(220)) }
-                            }
-                        }
-
-                        offset.x > width * 0.65f -> {
-                            onTapRight()
-                            if (!listState.canScrollForward) {
-                                onBoundaryNextChapter()
-                            } else {
-                                scope.launch { listState.animateScrollBy(pageStepPx, tween(220)) }
-                            }
-                        }
-
-                        else -> onTapCenter()
-                    }
-                }
+            .pointerInput(bookId, jumpSessionKey) {
+                detectTapGestures { onTapToggleMenu() }
             },
         contentPadding = PaddingValues(
             start = settings.readerHorizontalMarginDp.dp,
             end = settings.readerHorizontalMarginDp.dp,
             top = 18.dp,
-            bottom = 44.dp
+            bottom = 52.dp
         )
     ) {
+        if (loadedStartChapter > 0) {
+            item(key = "feed_prev_chapter_$loadedStartChapter") {
+                val prevTitle = chapterHeaders.getOrNull(loadedStartChapter - 1)?.title
+                    ?: "Chương $loadedStartChapter"
+                Surface(
+                    color = palette.barSurface.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, palette.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 20.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onJumpToPrevChapter(loadedStartChapter - 1) }
+                ) {
+                    Text(
+                        text = "↑ Đọc chương trước: $prevTitle",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.accent,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+        }
+
         itemsIndexed(
-            items = blocks,
-            key = { idx, _ -> "${chapterId}_$idx" },
-            contentType = { _, block -> block::class.simpleName }
-        ) { _, block ->
+            items = feedItems,
+            key = { _, item -> "ch_${item.chapterIndex}_blk_${item.blockIndexInChapter}" },
+            contentType = { _, item -> item.block::class.simpleName }
+        ) { _, item ->
+            if (item.isChapterStart && item.chapterIndex > loadedStartChapter) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 24.dp, bottom = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HorizontalDivider(color = palette.outline.copy(alpha = 0.35f))
+                    Text(
+                        text = "CHƯƠNG ${item.chapterIndex + 1} / ${chapterHeaders.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.accent,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 1.2.sp
+                    )
+                }
+            }
+
             ReaderBlockView(
-                block = block,
+                block = item.block,
                 fontFamily = fontFamily,
                 settings = settings,
                 palette = palette
             )
+        }
+
+        if (isLoadingNextChapter) {
+            item(key = "feed_loading_more") {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 20.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp,
+                        color = palette.accent
+                    )
+                }
+            }
+        } else if (loadedEndChapter >= chapterHeaders.lastIndex && feedItems.isNotEmpty()) {
+            item(key = "feed_end_of_book") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 28.dp, bottom = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HorizontalDivider(color = palette.outline.copy(alpha = 0.3f))
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "✦ Hết sách ✦",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.accent,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (bookTitle.isNotBlank()) {
+                        Text(
+                            text = bookTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.secondaryText,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadingModeSegmentedBar(
+    selectedMode: ReadingScrollMode,
+    palette: ReaderPalette,
+    onSelect: (ReadingScrollMode) -> Unit
+) {
+    Surface(
+        color = palette.background.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, palette.outline.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ReadingScrollMode.entries.forEach { mode ->
+                val selected = mode == selectedMode
+                val icon = when (mode) {
+                    ReadingScrollMode.TAP_RIGHT_PAGE -> Icons.Default.TouchApp
+                    ReadingScrollMode.VERTICAL_FEED -> Icons.Default.SwipeVertical
+                }
+                Surface(
+                    color = if (selected) palette.accentContainer else androidx.compose.ui.graphics.Color.Transparent,
+                    shape = RoundedCornerShape(10.dp),
+                    border = if (selected) BorderStroke(1.dp, palette.accent.copy(alpha = 0.7f)) else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelect(mode) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = mode.label,
+                            tint = if (selected) palette.onAccentContainer else palette.secondaryText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) palette.onAccentContainer else palette.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ReadingModeCardsRow(
+    selectedMode: ReadingScrollMode,
+    onSelect: (ReadingScrollMode) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        ReadingScrollMode.entries.forEach { mode ->
+            val selected = mode == selectedMode
+            val icon = when (mode) {
+                ReadingScrollMode.TAP_RIGHT_PAGE -> Icons.Default.TouchApp
+                ReadingScrollMode.VERTICAL_FEED -> Icons.Default.SwipeVertical
+            }
+            Surface(
+                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    width = if (selected) 1.5.dp else 1.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onSelect(mode) }
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = mode.label,
+                        tint = if (selected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = mode.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                        color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                        else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = mode.subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }

@@ -5,6 +5,8 @@ import com.bookandpeace.app.data.ai.DeepSummaryRepository
 import com.bookandpeace.app.data.ai.ScriptSegmentParser
 import com.bookandpeace.app.data.ai.ShareToGeminiHelper
 import com.bookandpeace.app.data.ai.VanVoPromptBuilder
+import com.bookandpeace.app.data.local.AppSettings
+import com.bookandpeace.app.data.local.ReadingScrollMode
 import com.bookandpeace.app.data.local.StoryStyleMode
 import com.bookandpeace.app.data.parser.EpubParser
 import com.bookandpeace.app.data.parser.TxtParser
@@ -270,5 +272,15 @@ class BookAndPeaceCoreTests {
             }
         }
         assertEquals(14, totalFullEpisodes)
+    }
+
+    @Test
+    fun appSettings_mapsTwoReadingScrollModesCleanly() {
+        val tapModeSettings = AppSettings(readerPaginatedMode = true)
+        assertEquals(ReadingScrollMode.TAP_RIGHT_PAGE, tapModeSettings.readingScrollMode)
+
+        val feedModeSettings = AppSettings(readerPaginatedMode = false)
+        assertEquals(ReadingScrollMode.VERTICAL_FEED, feedModeSettings.readingScrollMode)
+        assertEquals(2, ReadingScrollMode.entries.size)
     }
 }

@@ -27,6 +27,23 @@ enum class ReaderThemeMode(
     MIDNIGHT_NIGHT("Đêm Trầm", "Đọc phòng tối trước khi ngủ", true)
 }
 
+enum class ReadingScrollMode(
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    TAP_RIGHT_PAGE(
+        label = "Bấm phải lật trang",
+        shortLabel = "Bấm phải",
+        subtitle = "Chạm cạnh phải để sang trang, chạm trái để lùi lại"
+    ),
+    VERTICAL_FEED(
+        label = "Lướt dọc (Newsfeed)",
+        shortLabel = "Lướt dọc",
+        subtitle = "Lướt từ dưới lên trên liên tục như Newsfeed Facebook"
+    )
+}
+
 enum class PageTurnStyle(val label: String) {
     REALISTIC_BOOK("Lật góc giấy"),
     SMOOTH_SLIDE("Trượt êm")
@@ -67,6 +84,9 @@ data class AppSettings(
 ) {
     val hasGeminiKey: Boolean
         get() = geminiApiKey.isNotBlank()
+
+    val readingScrollMode: ReadingScrollMode
+        get() = if (readerPaginatedMode) ReadingScrollMode.TAP_RIGHT_PAGE else ReadingScrollMode.VERTICAL_FEED
 }
 
 class UserPreferences(private val context: Context) {
@@ -190,6 +210,10 @@ class UserPreferences(private val context: Context) {
 
     suspend fun setReaderPaginatedMode(paginated: Boolean) {
         context.dataStore.edit { it[Keys.READER_PAGINATED_MODE] = paginated }
+    }
+
+    suspend fun setReadingScrollMode(mode: ReadingScrollMode) {
+        setReaderPaginatedMode(mode == ReadingScrollMode.TAP_RIGHT_PAGE)
     }
 
     suspend fun setReaderPageTurnStyle(style: PageTurnStyle) {

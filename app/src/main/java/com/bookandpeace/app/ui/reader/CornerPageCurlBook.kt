@@ -462,10 +462,10 @@ internal fun CornerPageCurlBook(
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
 
-                            // Reserve outer left & right bezels exclusively for Android System Back gesture
-                            if (downPos.x < leftEdgeGuardPx || downPos.x > (w - rightEdgeGuardPx)) {
-                                return@awaitEachGesture
-                            }
+                            // Reserve outer left & right bezel DRAGS exclusively for Android System Back gesture,
+                            // while still letting quick one-handed right/left edge TAPS turn the page cleanly.
+                            val startedInSystemBackEdge =
+                                downPos.x < leftEdgeGuardPx || downPos.x > (w - rightEdgeGuardPx)
 
                             val velocityTracker = VelocityTracker()
                             velocityTracker.addPosition(down.uptimeMillis, downPos)
@@ -511,6 +511,11 @@ internal fun CornerPageCurlBook(
                                 velocityTracker.addPosition(change.uptimeMillis, currentPointerPos)
 
                                 if (!isDragging && hypot(totalDx, totalDy) > touchSlop) {
+                                    if (startedInSystemBackEdge) {
+                                        // Any drag starting in the system edge zone belongs to Android Back gesture
+                                        wasCancelled = true
+                                        break
+                                    }
                                     isDragging = true
                                     onInteractionStartState()
                                     finishPendingCommitImmediately()
@@ -586,13 +591,13 @@ internal fun CornerPageCurlBook(
                             }
 
                             if (!isDragging && (lastUptimeMillis - downTime) < 460L) {
-                                // Instant crisp single-tap zones: 35% Left / 30% Center / 35% Right
+                                // Instant crisp single-tap zones: 32% Left / 30% Center / 38% Right
                                 when {
-                                    downPos.x < w * 0.35f -> {
+                                    downPos.x < w * 0.32f -> {
                                         onInteractionStartState()
                                         triggerTapPrev(downPos.y)
                                     }
-                                    downPos.x > w * 0.65f -> {
+                                    downPos.x > w * 0.62f -> {
                                         onInteractionStartState()
                                         triggerTapNext(downPos.y)
                                     }

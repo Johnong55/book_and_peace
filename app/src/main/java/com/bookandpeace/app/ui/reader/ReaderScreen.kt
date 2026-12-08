@@ -228,7 +228,15 @@ fun ReaderScreen(
     onBack: () -> Unit,
     onOpenStoryteller: (Long) -> Unit
 ) {
-    val book by container.bookRepository.bookDao.observeBook(bookId).collectAsState(initial = null)
+    val book by remember(bookId) {
+        container.bookRepository.bookDao.observeBook(bookId)
+            .distinctUntilChanged { old, new ->
+                old?.id == new?.id &&
+                    old?.title == new?.title &&
+                    old?.localFilePath == new?.localFilePath &&
+                    old?.sourceType == new?.sourceType
+            }
+    }.collectAsState(initial = null)
     val chapterHeaders by container.bookRepository.chapterDao.observeChapterHeaders(bookId).collectAsState(initial = emptyList())
     val bookmarks by container.bookRepository.bookmarkDao.observeBookmarks(bookId).collectAsState(initial = emptyList())
     val settings by container.userPreferences.settingsFlow.collectAsState(initial = AppSettings())

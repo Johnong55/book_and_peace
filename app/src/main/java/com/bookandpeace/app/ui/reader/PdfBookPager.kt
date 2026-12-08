@@ -71,7 +71,10 @@ internal class PdfRenderEngine(pdfFile: File) {
     private val mutex = Mutex()
     private val pfd: ParcelFileDescriptor = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
     private val renderer: PdfRenderer = PdfRenderer(pfd)
-    private val cache = object : LruCache<Int, Bitmap>(8) {}
+    // 24 MB byte-bounded cache prevents OOM/GC thrashing on mid-range phones
+    private val cache = object : LruCache<Int, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = value.allocationByteCount
+    }
     private val aspectRatioCache = ConcurrentHashMap<Int, Float>()
 
     val pageCount: Int get() = renderer.pageCount
@@ -92,10 +95,11 @@ internal class PdfRenderEngine(pdfFile: File) {
                     val pageHeight = page.height.coerceAtLeast(1).toFloat()
                     aspectRatioCache[index] = (pageWidth / pageHeight).coerceIn(0.45f, 2.2f)
 
-                    val safeWidth = targetWidthPx.coerceIn(720, 1800)
+                    val safeWidth = targetWidthPx.coerceIn(640, 1440)
                     val ratio = safeWidth.toFloat() / pageWidth
-                    val height = (pageHeight * ratio).toInt().coerceIn(720, 3000)
-                    val bitmap = Bitmap.createBitmap(safeWidth, height, Bitmap.Config.ARGB_8888)
+                    val height = (pageHeight * ratio).toInt().coerceIn(640, 2200)
+                    // RGB_565 uses 50% less RAM and uploads 2x faster than ARGB_8888 for opaque PDF pages
+                    val bitmap = Bitmap.createBitmap(safeWidth, height, Bitmap.Config.RGB_565)
                     val canvas = Canvas(bitmap)
                     canvas.drawColor(AndroidColor.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -158,8 +162,8 @@ internal fun PdfBookPagerCanvas(
     val density = LocalDensity.current
     val screenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.roundToPx() }
     val renderWidthPx = remember(screenWidthPx, zoomScale) {
-        val factor = if (zoomScale > 1.2f) 1.65f else 1.30f
-        (screenWidthPx * factor).toInt().coerceIn(840, 1700)
+        val factor = if (zoomScale > 1.2f) 1.45f else 1.05f
+        (screenWidthPx * factor).toInt().coerceIn(720, 1440)
     }
 
     if (engine == null || engine.pageCount <= 0) {

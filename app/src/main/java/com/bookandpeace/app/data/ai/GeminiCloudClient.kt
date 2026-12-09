@@ -37,18 +37,42 @@ class GeminiCloudClient(
         private const val CHUNK_SIZE_CHARS = 70_000
 
         val DEFAULT_TEXT_FALLBACKS = listOf(
-            "gemini-3.8-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash-lite",
             "gemini-2.5-flash",
-            "gemini-2.0-flash"
+            "gemini-2.5-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite"
         )
 
         val DEFAULT_TTS_FALLBACKS = listOf(
-            "gemini-3.8-flash-tts",
-            "gemini-3.8-flash-lite-tts",
-            "gemini-2.5-flash-preview-tts"
+            "gemini-2.5-flash-preview-tts",
+            "gemini-2.5-pro-preview-tts"
         )
+
+        private val LEGACY_INVALID_MODELS = setOf(
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts"
+        )
+
+        fun sanitizeTextModel(model: String?): String {
+            val trimmed = model?.trim().orEmpty()
+            return if (trimmed.isBlank() || trimmed in LEGACY_INVALID_MODELS) {
+                DEFAULT_TEXT_FALLBACKS.first()
+            } else {
+                trimmed
+            }
+        }
+
+        fun sanitizeTtsModel(model: String?): String {
+            val trimmed = model?.trim().orEmpty()
+            return if (trimmed.isBlank() || trimmed in LEGACY_INVALID_MODELS) {
+                DEFAULT_TTS_FALLBACKS.first()
+            } else {
+                trimmed
+            }
+        }
 
         val PREBUILT_VOICES = listOf(
             "Charon" to "Charon — Trầm ấm, dẫn chuyện (Khuyên dùng cho Kể Chuyện Sâu)",
@@ -190,8 +214,9 @@ class GeminiCloudClient(
         userPrompt: String,
         temperature: Double
     ): String {
+        val sanitizedPreferred = sanitizeTextModel(preferredModel)
         val candidates = buildList {
-            if (preferredModel.isNotBlank()) add(preferredModel)
+            if (sanitizedPreferred.isNotBlank()) add(sanitizedPreferred)
             DEFAULT_TEXT_FALLBACKS.forEach { if (it !in this) add(it) }
         }
 
@@ -247,9 +272,19 @@ class GeminiCloudClient(
 
         httpClient.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
+            if (response.code == 401 || response.code == 403) {
+                throw IllegalStateException("Google AI Studio API Key không hợp lệ hoặc không có quyền truy cập (${response.code}). Hãy kiểm tra lại trong Cài đặt.")
+            }
             if (response.code == 404 || response.code == 400) {
                 val msg = extractErrorMessage(body) ?: "Model $modelId không khả dụng (${response.code})"
-                if (response.code == 404 || msg.contains("not found", true) || msg.contains("not supported", true)) {
+                val isModelError = response.code == 404 ||
+                    msg.contains("not found", true) ||
+                    msg.contains("not supported", true) ||
+                    msg.contains("not available", true) ||
+                    msg.contains("deprecated", true) ||
+                    msg.contains("does not exist", true) ||
+                    (msg.contains("invalid", true) && msg.contains("model", true))
+                if (isModelError) {
                     throw ModelNotAvailableException(msg)
                 }
                 throw IllegalStateException(msg)

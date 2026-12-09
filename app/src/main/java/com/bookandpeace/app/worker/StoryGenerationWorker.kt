@@ -15,8 +15,10 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.bookandpeace.app.BookAndPeaceApp
 import com.bookandpeace.app.data.ai.GeminiNanoStatus
+import com.bookandpeace.app.data.ai.OfflineSummaryScriptGenerator
 import com.bookandpeace.app.data.ai.ScriptSegmentParser
-import com.bookandpeace.app.data.local.AiProviderType
+import com.bookandpeace.app.data.ai.StoryExecutionPlan
+import com.bookandpeace.app.data.ai.StoryGenerationRouter
 import com.bookandpeace.app.data.local.AudioSegmentEntity
 import com.bookandpeace.app.data.local.ScriptStatus
 import com.bookandpeace.app.data.local.SegmentStatus
@@ -75,7 +77,7 @@ class StoryGenerationWorker(
 
         ensureChannel()
         runCatching {
-            setForeground(createForegroundInfo(book.title, "Đang khởi động AI kể chuyện..."))
+            setForeground(createForegroundInfo(book.title, "Đang khởi động trình tạo kịch bản..."))
         }
 
         return try {
@@ -86,39 +88,71 @@ class StoryGenerationWorker(
                     container.deepSummaryRepository.findForBook(book.title, book.sourceRef)
                 } else null
 
-                val sourceText: String
-                if (deepSummary != null) {
-                    scriptDao.updateStatus(
-                        scriptId = scriptId,
-                        status = ScriptStatus.GENERATING_SCRIPT,
-                        message = "Dùng Bản Tóm Tắt Sâu có sẵn (tiết kiệm ~95% token API)..."
-                    )
-                    sourceText = deepSummary.toCompactAiSource()
-                } else {
-                    scriptDao.updateStatus(
-                        scriptId = scriptId,
-                        status = ScriptStatus.GENERATING_SCRIPT,
-                        message = "Đang đọc nội dung sách..."
-                    )
-                    val chapters = chapterDao.getChaptersForBook(book.id)
-                    sourceText = chapters.joinToString("\n\n") { ch ->
-                        "### ${ch.title}\n${ch.content}"
+                val plan = StoryGenerationRouter.resolve(
+                    selectedAiMode = script.aiProvider,
+                    hasGeminiKey = settings.hasGeminiKey,
+                    hasBuiltInDeepSummary = deepSummary != null,
+                    useDeepSummary = useDeepSummary
+                )
+
+                suspend fun loadBookChapters(): List<Pair<String, String>> =
+                    chapterDao.getChaptersForBook(book.id).map { it.title to it.content }
+
+                suspend fun loadCleanSourceText(): String {
+                    return if (deepSummary != null) {
+                        deepSummary.toCompactAiSource()
+                    } else {
+                        val loaded = loadBookChapters()
+                        loaded.joinToString("\n\n") { (title, content) ->
+                            val cleanBody = OfflineSummaryScriptGenerator.cleanSourceText(content)
+                            if (cleanBody.isBlank()) "" else "### $title\n$cleanBody"
+                        }.trim()
                     }
                 }
-                if (sourceText.isBlank()) {
-                    throw IllegalStateException("Cuốn sách này chưa có nội dung văn bản")
-                }
 
-                val selectedProvider = if (script.aiProvider == AiProviderType.AUTO) {
-                    if (settings.hasGeminiKey) AiProviderType.GEMINI_CLOUD else AiProviderType.GEMINI_NANO
-                } else {
-                    script.aiProvider
-                }
+                rawScriptText = when (plan) {
+                    StoryExecutionPlan.USE_BUILT_IN_DEEP_SUMMARY -> {
+                        scriptDao.updateStatus(
+                            scriptId = scriptId,
+                            status = ScriptStatus.GENERATING_SCRIPT,
+                            message = "Dùng Bản Tóm Tắt Sâu có sẵn (0đ • không cần API Key)..."
+                        )
+                        deepSummary!!.toZeroTokenAudioScript()
+                    }
 
-                rawScriptText = when (selectedProvider) {
-                    AiProviderType.GEMINI_CLOUD -> {
-                        if (!settings.hasGeminiKey) {
-                            throw IllegalStateException("Chưa có Google AI Studio Free API Key. Vào Cài đặt để nạp key miễn phí hoặc chọn nghe thẳng Bản Tóm Tắt Sâu.")
+                    StoryExecutionPlan.USE_OFFLINE_SUMMARY -> {
+                        scriptDao.updateStatus(
+                            scriptId = scriptId,
+                            status = ScriptStatus.GENERATING_SCRIPT,
+                            message = "Đang tóm tắt nội dung sách Offline (0đ)..."
+                        )
+                        updateProgressNotification(book.title, "Đang tạo kịch bản tóm tắt Offline...")
+                        if (deepSummary != null) {
+                            deepSummary.toZeroTokenAudioScript()
+                        } else {
+                            val loaded = loadBookChapters()
+                            OfflineSummaryScriptGenerator.generateFromChapters(
+                                bookTitle = book.title,
+                                author = book.author,
+                                chapters = loaded,
+                                styleMode = script.styleMode
+                            )
+                        }
+                    }
+
+                    StoryExecutionPlan.USE_GEMINI_CLOUD -> {
+                        scriptDao.updateStatus(
+                            scriptId = scriptId,
+                            status = ScriptStatus.GENERATING_SCRIPT,
+                            message = if (deepSummary != null) {
+                                "Dùng Bản Tóm Tắt Sâu có sẵn (tiết kiệm ~95% token API)..."
+                            } else {
+                                "Đang đọc nội dung sách gửi Gemini AI..."
+                            }
+                        )
+                        val sourceText = loadCleanSourceText()
+                        if (sourceText.isBlank()) {
+                            throw IllegalStateException("Cuốn sách này chưa có nội dung văn bản (ví dụ PDF dạng ảnh scan).")
                         }
                         container.geminiCloudClient.generateVanVoScript(
                             apiKey = settings.geminiApiKey,
@@ -133,9 +167,41 @@ class StoryGenerationWorker(
                         )
                     }
 
-                    AiProviderType.GEMINI_NANO -> {
+                    StoryExecutionPlan.USE_GEMINI_NANO_WITH_OFFLINE_FALLBACK -> {
                         val nanoStatus = container.geminiNanoClient.checkAvailability()
-                        if (nanoStatus == GeminiNanoStatus.UNAVAILABLE && settings.hasGeminiKey) {
+                        if (nanoStatus != GeminiNanoStatus.UNAVAILABLE) {
+                            val sourceText = loadCleanSourceText()
+                            if (sourceText.isBlank()) {
+                                throw IllegalStateException("Cuốn sách này chưa có nội dung văn bản để tóm tắt.")
+                            }
+                            runCatching {
+                                container.geminiNanoClient.generateVanVoScriptOnDevice(
+                                    bookTitle = book.title,
+                                    author = book.author,
+                                    fullText = sourceText,
+                                    styleMode = script.styleMode,
+                                    onProgress = { msg -> updateProgressNotification(book.title, msg) }
+                                )
+                            }.getOrElse {
+                                // Smooth fallback to offline extractive summarizer if Nano fails on device
+                                scriptDao.updateStatus(
+                                    scriptId = scriptId,
+                                    status = ScriptStatus.GENERATING_SCRIPT,
+                                    message = "Gemini Nano chưa sẵn sàng — chuyển sang tóm tắt Offline..."
+                                )
+                                val loaded = loadBookChapters()
+                                OfflineSummaryScriptGenerator.generateFromChapters(
+                                    bookTitle = book.title,
+                                    author = book.author,
+                                    chapters = loaded,
+                                    styleMode = script.styleMode
+                                )
+                            }
+                        } else if (settings.hasGeminiKey) {
+                            val sourceText = loadCleanSourceText()
+                            if (sourceText.isBlank()) {
+                                throw IllegalStateException("Cuốn sách này chưa có nội dung văn bản.")
+                            }
                             container.geminiCloudClient.generateVanVoScript(
                                 apiKey = settings.geminiApiKey,
                                 preferredModel = settings.geminiTextModel,
@@ -146,17 +212,24 @@ class StoryGenerationWorker(
                                 onProgress = { msg -> updateProgressNotification(book.title, msg) }
                             )
                         } else {
-                            container.geminiNanoClient.generateVanVoScriptOnDevice(
+                            scriptDao.updateStatus(
+                                scriptId = scriptId,
+                                status = ScriptStatus.GENERATING_SCRIPT,
+                                message = "Máy chưa hỗ trợ Gemini Nano — đang tóm tắt Offline (0đ)..."
+                            )
+                            val loaded = loadBookChapters()
+                            OfflineSummaryScriptGenerator.generateFromChapters(
                                 bookTitle = book.title,
                                 author = book.author,
-                                fullText = sourceText,
-                                styleMode = script.styleMode,
-                                onProgress = { msg -> updateProgressNotification(book.title, msg) }
+                                chapters = loaded,
+                                styleMode = script.styleMode
                             )
                         }
                     }
 
-                    else -> throw IllegalStateException("Hãy dán kịch bản từ App Gemini trước khi thu âm")
+                    StoryExecutionPlan.NEEDS_API_KEY_PROMPT -> {
+                        throw IllegalStateException("Chưa có Google AI Studio API Key. Bạn có thể bấm Thử lại bằng chế độ Offline 0đ hoặc nạp Key miễn phí trong Cài đặt.")
+                    }
                 }
 
                 val updatedScript = script.copy(
@@ -201,7 +274,10 @@ class StoryGenerationWorker(
 
             var lastEngineUsed = ""
             savedSegments.forEachIndexed { idx, segment ->
-                if (idx > 0) kotlinx.coroutines.delay(1200L)
+                // Only throttle between segments when calling cloud Gemini TTS (no delay needed for offline Android TTS)
+                if (idx > 0 && lastEngineUsed.contains("Gemini", ignoreCase = true)) {
+                    kotlinx.coroutines.delay(900L)
+                }
                 val statusMsg = "Đang thu âm đoạn ${idx + 1}/${savedSegments.size}: ${segment.sectionTitle}"
                 scriptDao.updateStatus(scriptId, ScriptStatus.GENERATING_AUDIO, statusMsg)
                 scriptDao.updateSegmentAudio(segment.id, null, 0L, SegmentStatus.SYNTHESIZING)

@@ -70,6 +70,9 @@ interface StoryScriptDao {
     @Query("SELECT * FROM story_scripts WHERE bookId = :bookId ORDER BY updatedAt DESC")
     fun observeScriptsForBook(bookId: Long): Flow<List<StoryScriptEntity>>
 
+    @Query("SELECT * FROM story_scripts WHERE bookId = :bookId ORDER BY updatedAt DESC")
+    suspend fun getScriptsForBook(bookId: Long): List<StoryScriptEntity>
+
     @Query("SELECT * FROM story_scripts ORDER BY updatedAt DESC")
     fun observeAllScripts(): Flow<List<StoryScriptEntity>>
 

@@ -58,8 +58,8 @@ enum class AmbientSoundMode(val label: String, val subtitle: String) {
 
 data class AppSettings(
     val geminiApiKey: String = BuildConfig.DEFAULT_GEMINI_API_KEY,
-    val geminiTextModel: String = "gemini-3.8-flash",
-    val geminiTtsModel: String = "gemini-3.8-flash-tts",
+    val geminiTextModel: String = "gemini-2.5-flash",
+    val geminiTtsModel: String = "gemini-2.5-flash-preview-tts",
     val geminiVoiceName: String = "Charon",
     val preferredAiMode: String = AiProviderType.AUTO,
     val preferredTtsEngine: String = TtsEngineType.AUTO,
@@ -130,8 +130,8 @@ class UserPreferences(private val context: Context) {
 
         AppSettings(
             geminiApiKey = effectiveKey,
-            geminiTextModel = prefs[Keys.GEMINI_TEXT_MODEL] ?: "gemini-3.8-flash",
-            geminiTtsModel = prefs[Keys.GEMINI_TTS_MODEL] ?: "gemini-3.8-flash-tts",
+            geminiTextModel = com.bookandpeace.app.data.ai.GeminiCloudClient.sanitizeTextModel(prefs[Keys.GEMINI_TEXT_MODEL]),
+            geminiTtsModel = com.bookandpeace.app.data.ai.GeminiCloudClient.sanitizeTtsModel(prefs[Keys.GEMINI_TTS_MODEL]),
             geminiVoiceName = prefs[Keys.GEMINI_VOICE_NAME] ?: "Charon",
             preferredAiMode = prefs[Keys.PREFERRED_AI_MODE] ?: AiProviderType.AUTO,
             preferredTtsEngine = prefs[Keys.PREFERRED_TTS_ENGINE] ?: TtsEngineType.AUTO,

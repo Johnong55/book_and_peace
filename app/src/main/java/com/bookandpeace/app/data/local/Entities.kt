@@ -42,6 +42,7 @@ object AiProviderType {
     const val AUTO = "AUTO"
     const val GEMINI_CLOUD = "GEMINI_CLOUD"
     const val GEMINI_NANO = "GEMINI_NANO"
+    const val OFFLINE_LOCAL = "OFFLINE_LOCAL"
     const val GEMINI_APP_SHARE = "GEMINI_APP_SHARE"
 }
 

@@ -254,7 +254,7 @@ class BookRepository(
     }
 
     suspend fun deleteBook(bookId: Long) = withContext(Dispatchers.IO) {
-        val scripts = storyScriptDao.getScriptById(bookId)
+        val scripts = storyScriptDao.getScriptsForBook(bookId)
         val book = bookDao.getBookById(bookId)
         book?.coverPath?.let { path ->
             if (path.startsWith(context.filesDir.absolutePath)) {
@@ -267,8 +267,8 @@ class BookRepository(
             }
         }
         bookDao.deleteBookById(bookId)
-        scripts?.let {
-            runCatching { File(context.filesDir, "audiobooks/script_${it.id}").deleteRecursively() }
+        scripts.forEach { script ->
+            runCatching { File(context.filesDir, "audiobooks/script_${script.id}").deleteRecursively() }
         }
     }
 
@@ -280,6 +280,15 @@ class BookRepository(
         ttsEngine: String,
         useDeepSummary: Boolean = true
     ): Long {
+        val statusMsg = when (aiProvider) {
+            com.bookandpeace.app.data.local.AiProviderType.OFFLINE_LOCAL ->
+                "Đang tạo kịch bản tóm tắt Offline (0đ)..."
+            else -> if (useDeepSummary) {
+                "Đang viết kịch bản Kể Chuyện Sâu (chế độ tiết kiệm token)..."
+            } else {
+                "Đang xếp hàng chạy ngầm..."
+            }
+        }
         val scriptId = storyScriptDao.insertScript(
             StoryScriptEntity(
                 bookId = bookId,
@@ -288,11 +297,7 @@ class BookRepository(
                 aiProvider = aiProvider,
                 ttsEngine = ttsEngine,
                 status = ScriptStatus.GENERATING_SCRIPT,
-                statusMessage = if (useDeepSummary) {
-                    "Đang viết kịch bản Kể Chuyện Sâu (chế độ tiết kiệm token)..."
-                } else {
-                    "Đang xếp hàng chạy ngầm..."
-                }
+                statusMessage = statusMsg
             )
         )
         StoryGenerationWorker.enqueue(
@@ -302,6 +307,32 @@ class BookRepository(
             useDeepSummary = useDeepSummary
         )
         return scriptId
+    }
+
+    suspend fun retryScriptGeneration(
+        script: StoryScriptEntity,
+        aiProviderOverride: String? = null,
+        ttsEngineOverride: String? = null,
+        useDeepSummary: Boolean = true
+    ) {
+        val hasScript = script.rawScript.isNotBlank()
+        val effectiveAi = aiProviderOverride ?: script.aiProvider
+        val effectiveTts = ttsEngineOverride ?: script.ttsEngine
+        storyScriptDao.updateScript(
+            script.copy(
+                aiProvider = effectiveAi,
+                ttsEngine = effectiveTts,
+                status = if (hasScript) ScriptStatus.GENERATING_AUDIO else ScriptStatus.GENERATING_SCRIPT,
+                statusMessage = if (hasScript) "Đang thử thu âm lại..." else "Đang thử tạo lại kịch bản...",
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        StoryGenerationWorker.enqueue(
+            context = context,
+            scriptId = script.id,
+            audioOnly = hasScript,
+            useDeepSummary = useDeepSummary
+        )
     }
 
     suspend fun startZeroTokenAudioFromDeepSummary(

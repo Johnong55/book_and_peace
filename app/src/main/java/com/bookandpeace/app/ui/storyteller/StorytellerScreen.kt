@@ -8,21 +8,27 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
@@ -46,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,8 +66,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.bookandpeace.app.data.AppContainer
+import com.bookandpeace.app.data.ai.ScriptSegmentParser
 import com.bookandpeace.app.data.ai.ShareToGeminiHelper
+import com.bookandpeace.app.data.ai.StoryExecutionPlan
+import com.bookandpeace.app.data.ai.StoryGenerationRouter
 import com.bookandpeace.app.data.local.AiProviderType
 import com.bookandpeace.app.data.local.AppSettings
 import com.bookandpeace.app.data.local.ScriptStatus
@@ -84,7 +95,9 @@ fun StorytellerScreen(
 
     val book by container.bookRepository.bookDao.observeBook(bookId).collectAsState(initial = null)
     val scripts by container.bookRepository.storyScriptDao.observeScriptsForBook(bookId).collectAsState(initial = emptyList())
-    val settings by container.userPreferences.settingsFlow.collectAsState(initial = AppSettings())
+    val settingsOrNull by container.userPreferences.settingsFlow.collectAsState(initial = null)
+    val settings = settingsOrNull ?: AppSettings()
+    val settingsLoaded = settingsOrNull != null
 
     val matchedDeepSummary = remember(book?.title, book?.sourceRef) {
         book?.let { container.deepSummaryRepository.findForBook(it.title, it.sourceRef) }
@@ -95,10 +108,21 @@ fun StorytellerScreen(
     var showAdvanced by remember { mutableStateOf(false) }
     var selectedAiMode by remember { mutableStateOf(AiProviderType.AUTO) }
     var selectedTts by remember { mutableStateOf(TtsEngineType.AUTO) }
+    var prefsInitialized by remember { mutableStateOf(false) }
 
+    var showApiKeyChoiceDialog by remember { mutableStateOf(false) }
     var showPasteDialog by remember { mutableStateOf(false) }
     var pastedScriptText by remember { mutableStateOf("") }
     var editingScript by remember { mutableStateOf<StoryScriptEntity?>(null) }
+    var viewingScript by remember { mutableStateOf<StoryScriptEntity?>(null) }
+
+    LaunchedEffect(settingsLoaded) {
+        if (settingsLoaded && !prefsInitialized) {
+            selectedAiMode = settings.preferredAiMode
+            selectedTts = settings.preferredTtsEngine
+            prefsInitialized = true
+        }
+    }
 
     val styleOptions = listOf(
         StoryStyleMode.VAN_VO_QUICK to "Kể nhanh 10p",
@@ -106,6 +130,30 @@ fun StorytellerScreen(
         StoryStyleMode.VAN_VO_DEEP to "Phân tích sâu 30p+",
         StoryStyleMode.BEDTIME_CALM to "Đêm khuya"
     )
+
+    fun launchOfflineSummary() {
+        val b = book ?: return
+        scope.launch {
+            if (matchedDeepSummary != null && useDeepSummarySource) {
+                container.bookRepository.startZeroTokenAudioFromDeepSummary(
+                    bookId = b.id,
+                    entry = matchedDeepSummary,
+                    ttsEngine = selectedTts
+                )
+                snackbarHostState.showSnackbar("Đang tạo kịch bản & thu âm từ Bản Tóm Tắt Sâu (0đ)!")
+            } else {
+                container.bookRepository.startBackgroundStoryGeneration(
+                    bookId = b.id,
+                    bookTitle = b.title,
+                    styleMode = selectedStyle,
+                    aiProvider = AiProviderType.OFFLINE_LOCAL,
+                    ttsEngine = selectedTts,
+                    useDeepSummary = useDeepSummarySource
+                )
+                snackbarHostState.showSnackbar("Đang tạo kịch bản tóm tắt Offline (0đ) & thu âm chạy ngầm...")
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -143,6 +191,47 @@ fun StorytellerScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (settingsLoaded && !settings.hasGeminiKey) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Key,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Chế độ Tóm tắt Offline (0đ) đang bật",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    "Bấm tạo kịch bản chạy ngay không cần API Key. Muốn AI phân tích sâu hơn thì nạp Gemini Key miễn phí.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                            TextButton(onClick = onOpenSettings) {
+                                Text("Nhập Key")
+                            }
+                        }
+                    }
+                }
+            }
+
             if (matchedDeepSummary != null) {
                 item {
                     Surface(
@@ -220,29 +309,67 @@ fun StorytellerScreen(
 
             item {
                 Button(
+                    enabled = book != null && settingsLoaded,
                     onClick = {
                         val b = book ?: return@Button
-                        if (!settings.hasGeminiKey && selectedAiMode != AiProviderType.GEMINI_NANO) {
-                            onOpenSettings()
-                            return@Button
-                        }
-                        scope.launch {
-                            container.bookRepository.startBackgroundStoryGeneration(
-                                bookId = b.id,
-                                bookTitle = b.title,
-                                styleMode = selectedStyle,
-                                aiProvider = selectedAiMode,
-                                ttsEngine = selectedTts,
-                                useDeepSummary = useDeepSummarySource
-                            )
-                            snackbarHostState.showSnackbar("Đang tạo kịch bản Kể Chuyện Sâu & thu âm chạy ngầm...")
+                        val plan = StoryGenerationRouter.resolve(
+                            selectedAiMode = selectedAiMode,
+                            hasGeminiKey = settings.hasGeminiKey,
+                            hasBuiltInDeepSummary = matchedDeepSummary != null,
+                            useDeepSummary = useDeepSummarySource
+                        )
+                        when (plan) {
+                            StoryExecutionPlan.NEEDS_API_KEY_PROMPT -> {
+                                // Show clear choice dialog instead of unexpectedly jumping to Settings
+                                showApiKeyChoiceDialog = true
+                            }
+
+                            StoryExecutionPlan.USE_BUILT_IN_DEEP_SUMMARY -> {
+                                val summary = matchedDeepSummary
+                                if (summary != null) {
+                                    scope.launch {
+                                        container.bookRepository.startZeroTokenAudioFromDeepSummary(
+                                            bookId = b.id,
+                                            entry = summary,
+                                            ttsEngine = selectedTts
+                                        )
+                                        snackbarHostState.showSnackbar("Đang tạo kịch bản & thu âm từ Bản Tóm Tắt Sâu (0đ)!")
+                                    }
+                                } else {
+                                    launchOfflineSummary()
+                                }
+                            }
+
+                            StoryExecutionPlan.USE_OFFLINE_SUMMARY -> {
+                                launchOfflineSummary()
+                            }
+
+                            StoryExecutionPlan.USE_GEMINI_CLOUD,
+                            StoryExecutionPlan.USE_GEMINI_NANO_WITH_OFFLINE_FALLBACK -> {
+                                scope.launch {
+                                    container.bookRepository.startBackgroundStoryGeneration(
+                                        bookId = b.id,
+                                        bookTitle = b.title,
+                                        styleMode = selectedStyle,
+                                        aiProvider = selectedAiMode,
+                                        ttsEngine = selectedTts,
+                                        useDeepSummary = useDeepSummarySource
+                                    )
+                                    snackbarHostState.showSnackbar("Đang tạo kịch bản Kể Chuyện Sâu & thu âm chạy ngầm...")
+                                }
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Tạo Sách nói Kể Chuyện Sâu (Chạy ngầm)")
+                    val btnLabel = if (settings.hasGeminiKey) {
+                        "Tạo kịch bản & Sách nói AI (Chạy ngầm)"
+                    } else {
+                        "Tạo kịch bản tóm tắt & Sách nói (Miễn phí 0đ)"
+                    }
+                    Text(btnLabel)
                 }
             }
 
@@ -262,6 +389,7 @@ fun StorytellerScreen(
                                 items(
                                     listOf(
                                         AiProviderType.AUTO to "Tự động",
+                                        AiProviderType.OFFLINE_LOCAL to "Offline (0đ)",
                                         AiProviderType.GEMINI_CLOUD to "Gemini API",
                                         AiProviderType.GEMINI_NANO to "Gemini Nano"
                                     )
@@ -327,12 +455,13 @@ fun StorytellerScreen(
                 item {
                     HorizontalDivider()
                     Spacer(Modifier.height(4.dp))
-                    Text("Bản Sách nói đã tạo (${scripts.size})", style = MaterialTheme.typography.titleMedium)
+                    Text("Bản Kịch bản & Sách nói đã tạo (${scripts.size})", style = MaterialTheme.typography.titleMedium)
                 }
 
                 items(scripts, key = { it.id }) { script ->
                     SimpleScriptRow(
                         script = script,
+                        onViewScript = { viewingScript = script },
                         onPlay = {
                             scope.launch {
                                 val segs = container.bookRepository.storyScriptDao.getSegments(script.id)
@@ -346,7 +475,20 @@ fun StorytellerScreen(
                                         speed = settings.playbackSpeed
                                     )
                                     onOpenPlayer()
+                                } else {
+                                    snackbarHostState.showSnackbar("Chưa có đoạn âm thanh nào sẵn sàng để phát.")
                                 }
+                            }
+                        },
+                        onRetryOffline = {
+                            scope.launch {
+                                container.bookRepository.retryScriptGeneration(
+                                    script = script,
+                                    aiProviderOverride = AiProviderType.OFFLINE_LOCAL,
+                                    ttsEngineOverride = TtsEngineType.ANDROID_TTS,
+                                    useDeepSummary = useDeepSummarySource
+                                )
+                                snackbarHostState.showSnackbar("Đang chạy lại bằng chế độ Offline (0đ)...")
                             }
                         },
                         onEdit = { editingScript = script },
@@ -358,6 +500,92 @@ fun StorytellerScreen(
 
             item { Spacer(Modifier.height(60.dp)) }
         }
+    }
+
+    if (showApiKeyChoiceDialog) {
+        AlertDialog(
+            onDismissRequest = { showApiKeyChoiceDialog = false },
+            title = { Text("Chưa có Gemini API Key") },
+            text = {
+                Text(
+                    "Bạn đang chọn chế độ \"Gemini API\" nhưng chưa nhập API Key. Bạn có thể tạo kịch bản tóm tắt Offline miễn phí ngay bây giờ (không cần Key), hoặc vào Cài đặt để nạp Key miễn phí từ Google AI Studio."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showApiKeyChoiceDialog = false
+                    selectedAiMode = AiProviderType.OFFLINE_LOCAL
+                    launchOfflineSummary()
+                }) {
+                    Text("Tạo Offline ngay (0đ)")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { showApiKeyChoiceDialog = false }) {
+                        Text("Đóng")
+                    }
+                    TextButton(onClick = {
+                        showApiKeyChoiceDialog = false
+                        onOpenSettings()
+                    }) {
+                        Text("Mở Cài đặt")
+                    }
+                }
+            }
+        )
+    }
+
+    viewingScript?.let { target ->
+        val segments = remember(target.id, target.rawScript) {
+            ScriptSegmentParser.parseToSegments(target.rawScript)
+        }
+        AlertDialog(
+            onDismissRequest = { viewingScript = null },
+            title = { Text(target.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (segments.isEmpty()) {
+                        Text(target.rawScript.ifBlank { "Kịch bản chưa có nội dung." })
+                    } else {
+                        segments.forEachIndexed { idx, seg ->
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "${idx + 1}. ${seg.sectionTitle}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = seg.spokenText,
+                                    fontFamily = FontFamily.Serif,
+                                    fontSize = 15.sp,
+                                    lineHeight = 23.sp
+                                )
+                            }
+                            if (idx < segments.lastIndex) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewingScript = null }) { Text("Đóng") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    viewingScript = null
+                    editingScript = target
+                }) { Text("Chỉnh sửa") }
+            }
+        )
     }
 
     if (showPasteDialog) {
@@ -425,7 +653,9 @@ fun StorytellerScreen(
 @Composable
 private fun SimpleScriptRow(
     script: StoryScriptEntity,
+    onViewScript: () -> Unit,
     onPlay: () -> Unit,
+    onRetryOffline: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -434,7 +664,7 @@ private fun SimpleScriptRow(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
@@ -457,11 +687,39 @@ private fun SimpleScriptRow(
         }
         if (isWorking) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        } else if (script.status == ScriptStatus.READY) {
-            FilledTonalButton(onClick = onPlay, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("Nghe Sách nói")
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (script.rawScript.isNotBlank()) {
+                OutlinedButton(
+                    onClick = onViewScript,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Đọc kịch bản")
+                }
+            }
+            if (!isWorking && script.status == ScriptStatus.READY) {
+                FilledTonalButton(
+                    onClick = onPlay,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Nghe Sách nói")
+                }
+            } else if (!isWorking && script.status == ScriptStatus.ERROR) {
+                FilledTonalButton(
+                    onClick = onRetryOffline,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Thử lại (Offline 0đ)")
+                }
             }
         }
     }

@@ -175,6 +175,7 @@ object ScriptSegmentParser {
 
     fun sanitizeForSpeech(text: String): String {
         return text
+            .replace(Regex("\\[\\[IMG:.*?]]"), " ")
             .replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
             .replace(Regex("__(.+?)__"), "$1")
             .replace(Regex("^#+\\s*", RegexOption.MULTILINE), "")
@@ -219,12 +220,45 @@ object ScriptSegmentParser {
         val chunks = mutableListOf<String>()
         val buf = StringBuilder()
         for (sentence in sentences) {
+            if (sentence.length > maxChars) {
+                if (buf.isNotEmpty()) {
+                    chunks.add(buf.toString().trim())
+                    buf.clear()
+                }
+                chunks.addAll(hardSplitByWords(sentence, maxChars))
+                continue
+            }
             if (buf.length + sentence.length + 1 > maxChars && buf.isNotEmpty()) {
                 chunks.add(buf.toString().trim())
                 buf.clear()
             }
             if (buf.isNotEmpty()) buf.append(' ')
             buf.append(sentence)
+        }
+        if (buf.isNotEmpty()) chunks.add(buf.toString().trim())
+        return chunks
+    }
+
+    private fun hardSplitByWords(text: String, maxChars: Int): List<String> {
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty()) return emptyList()
+        val chunks = mutableListOf<String>()
+        val buf = StringBuilder()
+        for (word in words) {
+            if (word.length > maxChars) {
+                if (buf.isNotEmpty()) {
+                    chunks.add(buf.toString().trim())
+                    buf.clear()
+                }
+                chunks.addAll(word.chunked(maxChars))
+                continue
+            }
+            if (buf.length + word.length + 1 > maxChars && buf.isNotEmpty()) {
+                chunks.add(buf.toString().trim())
+                buf.clear()
+            }
+            if (buf.isNotEmpty()) buf.append(' ')
+            buf.append(word)
         }
         if (buf.isNotEmpty()) chunks.add(buf.toString().trim())
         return chunks

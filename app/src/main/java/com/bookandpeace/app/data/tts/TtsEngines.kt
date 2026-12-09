@@ -35,7 +35,7 @@ data class TtsSynthesisResult(
     val engineUsed: String
 )
 
-class GeminiTtsEngine(
+open class GeminiTtsEngine(
     private val httpClient: OkHttpClient,
     private val json: Json
 ) {
@@ -44,7 +44,7 @@ class GeminiTtsEngine(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
-    suspend fun synthesize(
+    open suspend fun synthesize(
         apiKey: String,
         preferredModel: String,
         voiceName: String,
@@ -54,8 +54,9 @@ class GeminiTtsEngine(
     ): TtsSynthesisResult = withContext(Dispatchers.IO) {
         require(apiKey.isNotBlank()) { "Thiếu Google AI Studio API Key cho Gemini TTS" }
 
+        val sanitizedPreferred = GeminiCloudClient.sanitizeTtsModel(preferredModel)
         val candidates = buildList {
-            if (preferredModel.isNotBlank()) add(preferredModel)
+            if (sanitizedPreferred.isNotBlank()) add(sanitizedPreferred)
             GeminiCloudClient.DEFAULT_TTS_FALLBACKS.forEach { if (it !in this) add(it) }
         }
 
@@ -131,7 +132,13 @@ class GeminiTtsEngine(
             val body = response.body?.string().orEmpty()
             if (response.code == 404 || response.code == 400) {
                 val msg = extractError(body) ?: "Model TTS $modelId không khả dụng"
-                if (response.code == 404 || msg.contains("not found", true) || msg.contains("not supported", true)) {
+                val isModelError = response.code == 404 ||
+                    msg.contains("not found", true) ||
+                    msg.contains("not supported", true) ||
+                    msg.contains("not available", true) ||
+                    msg.contains("deprecated", true) ||
+                    (msg.contains("invalid", true) && msg.contains("model", true))
+                if (isModelError) {
                     throw ModelFallbackException(msg)
                 }
                 throw IllegalStateException(msg)
@@ -182,22 +189,28 @@ class GeminiTtsEngine(
     class RateLimitException(msg: String) : Exception(msg)
 }
 
-class AndroidSystemTtsEngine(private val context: Context) {
+open class AndroidSystemTtsEngine(private val context: Context?) {
 
-    suspend fun synthesize(
+    open suspend fun synthesize(
         text: String,
         outputFile: File
     ): TtsSynthesisResult = withContext(Dispatchers.IO) {
+        val cleanText = text.replace(Regex("<[^>]+>"), " ").trim().take(3500)
+        if (cleanText.isBlank()) {
+            throw IllegalStateException("Đoạn văn bản thu âm đang trống")
+        }
+        val appCtx = context?.applicationContext
+            ?: throw IllegalStateException("Không có Context để khởi tạo Android TTS")
         outputFile.parentFile?.mkdirs()
         val wavFile = File(outputFile.parentFile, "${outputFile.nameWithoutExtension}.wav")
 
         withTimeout(120_000L) {
-            val tts = initTts()
+            val tts = initTts(appCtx)
             try {
                 configureVietnameseVoice(tts)
-                synthesizeSingleUtterance(tts, text, wavFile)
+                synthesizeSingleUtterance(tts, cleanText, wavFile)
                 val duration = WavUtils.estimateWavDurationMs(wavFile)
-                    .takeIf { it > 0L } ?: (text.length * 68L).coerceAtLeast(2500L)
+                    .takeIf { it > 0L } ?: (cleanText.length * 68L).coerceAtLeast(2500L)
                 TtsSynthesisResult(
                     audioFile = wavFile,
                     durationMs = duration,
@@ -212,9 +225,9 @@ class AndroidSystemTtsEngine(private val context: Context) {
         }
     }
 
-    private suspend fun initTts(): TextToSpeech = suspendCancellableCoroutine { cont ->
+    private suspend fun initTts(appCtx: Context): TextToSpeech = suspendCancellableCoroutine { cont ->
         lateinit var engine: TextToSpeech
-        engine = TextToSpeech(context.applicationContext) { status ->
+        engine = TextToSpeech(appCtx) { status ->
             if (!cont.isActive) return@TextToSpeech
             if (status == TextToSpeech.SUCCESS) {
                 cont.resume(engine)
@@ -253,7 +266,7 @@ class AndroidSystemTtsEngine(private val context: Context) {
 
     private suspend fun synthesizeSingleUtterance(
         tts: TextToSpeech,
-        text: String,
+        cleanText: String,
         targetFile: File
     ) = suspendCancellableCoroutine<Unit> { cont ->
         val utteranceId = UUID.randomUUID().toString()
@@ -277,7 +290,6 @@ class AndroidSystemTtsEngine(private val context: Context) {
             }
         })
 
-        val cleanText = text.replace(Regex("<[^>]+>"), " ").trim()
         val params = Bundle()
         val res = tts.synthesizeToFile(cleanText, params, targetFile, utteranceId)
         if (res != TextToSpeech.SUCCESS && cont.isActive) {
@@ -286,10 +298,10 @@ class AndroidSystemTtsEngine(private val context: Context) {
     }
 }
 
-class CustomTtsEngine(private val httpClient: OkHttpClient) {
+open class CustomTtsEngine(private val httpClient: OkHttpClient) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun synthesize(
+    open suspend fun synthesize(
         endpointUrl: String,
         apiKey: String,
         voice: String,

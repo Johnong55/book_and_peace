@@ -7,6 +7,7 @@ import com.bookandpeace.app.data.parser.ComicBookParser
 import com.bookandpeace.app.data.parser.ComicPageRef
 import com.bookandpeace.app.data.parser.NaturalSortComparator
 import com.bookandpeace.app.data.parser.QuickChapterFilter
+import com.bookandpeace.app.data.remote.UrlBookDownloader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -132,5 +133,45 @@ class ComicReaderTests {
         val search1158 = QuickChapterFilter.filter(headers, "1158", newestFirst = true)
         assertEquals(1, search1158.size)
         assertEquals(1157, search1158.first().first)
+    }
+
+    @Test
+    fun driveFolderBrowser_extractsIdsAndParsesPublicFolderHtmlNaturally() {
+        assertEquals(
+            "1hMt-q8apl2pZP_8z49Rr6YIF_yLEp4TY",
+            UrlBookDownloader.extractDriveFolderId("http://drive.google.com/drive/folders/1hMt-q8apl2pZP_8z49Rr6YIF_yLEp4TY?usp=sharing")
+        )
+        assertEquals(
+            "1AbCdEfGhIjKlMnOpQrSt",
+            UrlBookDownloader.extractDriveFolderId("https://drive.google.com/drive/u/0/folders/1AbCdEfGhIjKlMnOpQrSt")
+        )
+
+        val sampleHtml = """
+            <html><head><title>Kho Sach Doc</title></head><body>
+              <div class="flip-entry" id="entry-file10">
+                <a href="https://drive.google.com/file/d/file10/view"><div class="flip-entry-title">Book 10.pdf</div></a>
+                <div class="flip-entry-last-modified"><div>8/28/18</div></div>
+              </div>
+              <div class="flip-entry" id="entry-sub1">
+                <a href="https://drive.google.com/drive/folders/sub1"><div class="flip-entry-title">Thư mục con</div></a>
+                <div class="flip-entry-last-modified"><div>8/29/18</div></div>
+              </div>
+              <div class="flip-entry" id="entry-file2">
+                <a href="https://drive.google.com/file/d/file2/view"><div class="flip-entry-title">Book 2.cbz</div></a>
+                <div class="flip-entry-last-modified"><div>8/28/18</div></div>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val listing = UrlBookDownloader.parseDriveFolderHtml("root123", sampleHtml)
+        assertEquals("Kho Sach Doc", listing.folderTitle)
+        assertEquals(3, listing.items.size)
+        // Folder sorted first, then files sorted naturally (Book 2 before Book 10)
+        assertTrue(listing.items[0].isFolder)
+        assertEquals("Thư mục con", listing.items[0].name)
+        assertEquals("Book 2.cbz", listing.items[1].name)
+        assertTrue(listing.items[1].isSupportedBook)
+        assertEquals("Book 10.pdf", listing.items[2].name)
+        assertEquals("https://drive.google.com/file/d/file10/view", listing.items[2].directUrl)
     }
 }

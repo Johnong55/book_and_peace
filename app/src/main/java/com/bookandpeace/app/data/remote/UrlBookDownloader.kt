@@ -2,7 +2,9 @@ package com.bookandpeace.app.data.remote
 
 import android.content.Context
 import com.bookandpeace.app.data.local.BookSourceType
+import com.bookandpeace.app.data.parser.CbzParser
 import com.bookandpeace.app.data.parser.EpubParser
+import com.bookandpeace.app.data.parser.NaturalSortComparator
 import com.bookandpeace.app.data.parser.ParsedBook
 import com.bookandpeace.app.data.parser.PdfParser
 import com.bookandpeace.app.data.parser.TxtParser
@@ -10,7 +12,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.jsoup.Jsoup
 import java.io.File
+import java.util.zip.ZipFile
 
 sealed class ResolvedDownloadUrl {
     data class DirectFile(val downloadUrl: String, val suggestedName: String) : ResolvedDownloadUrl()
@@ -23,6 +27,26 @@ data class DownloadedUrlBook(
     val savedLocalFilePath: String? = null
 )
 
+data class DriveFolderItem(
+    val id: String,
+    val name: String,
+    val isFolder: Boolean,
+    val lastModified: String = "",
+    val directUrl: String
+) {
+    val extension: String
+        get() = if (isFolder) "" else name.substringAfterLast('.', "").lowercase()
+
+    val isSupportedBook: Boolean
+        get() = !isFolder && extension in setOf("pdf", "epub", "cbz", "zip", "txt", "md")
+}
+
+data class DriveFolderListing(
+    val folderId: String,
+    val folderTitle: String,
+    val items: List<DriveFolderItem>
+)
+
 class UrlBookDownloader(
     private val context: Context,
     private val httpClient: OkHttpClient
@@ -31,8 +55,16 @@ class UrlBookDownloader(
         private const val USER_AGENT = "BookAndPeace/1.0 (Personal Literature Reader; Android)"
         private val DRIVE_FILE_REGEX = Regex("drive\\.google\\.com/file/d/([a-zA-Z0-9_\\-]+)")
         private val DRIVE_ID_PARAM_REGEX = Regex("drive\\.google\\.com/(?:open|uc)\\?.*?(?:&|\\?)?id=([a-zA-Z0-9_\\-]+)")
-        private val DRIVE_FOLDER_REGEX = Regex("drive\\.google\\.com/drive/(?:u/\\d+/)?folders/")
+        private val DRIVE_FOLDER_REGEX = Regex("drive\\.google\\.com/drive/(?:u/\\d+/)?folders/([a-zA-Z0-9_\\-]+)")
+        private val DRIVE_EMBED_FOLDER_REGEX = Regex("drive\\.google\\.com/embeddedfolderview\\?.*?id=([a-zA-Z0-9_\\-]+)")
         private val GOOGLE_DOCS_REGEX = Regex("docs\\.google\\.com/document/d/([a-zA-Z0-9_\\-]+)")
+
+        fun extractDriveFolderId(rawUrlOrId: String): String? {
+            val trimmed = rawUrlOrId.trim()
+            DRIVE_FOLDER_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+            DRIVE_EMBED_FOLDER_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+            return null
+        }
 
         fun resolveUrl(rawUrl: String): ResolvedDownloadUrl {
             val trimmed = rawUrl.trim()
@@ -40,10 +72,10 @@ class UrlBookDownloader(
                 "Đường dẫn phải bắt đầu bằng http:// hoặc https://"
             }
 
-            if (DRIVE_FOLDER_REGEX.containsMatchIn(trimmed)) {
+            if (extractDriveFolderId(trimmed) != null) {
                 return ResolvedDownloadUrl.FolderOrWebPage(
                     originalUrl = trimmed,
-                    reason = "Đây là link Thư mục Google Drive (chứa nhiều file). Hãy mở trong trình duyệt, bấm tải từng file EPUB/PDF rồi chọn Mở bằng Book & Peace hoặc dán link trực tiếp của 1 file."
+                    reason = "Đây là link Thư mục Google Drive (chứa nhiều file). Mở bằng trình duyệt kho Drive ngay trong app để chọn file cần tải."
                 )
             }
 
@@ -77,9 +109,90 @@ class UrlBookDownloader(
                 suggestedName = cleanName
             )
         }
+
+        /**
+         * Parses Google Drive's public embedded folder HTML (`embeddedfolderview?id=...#list`).
+         * Zero API key required for public/anyone-with-link Drive folders.
+         */
+        fun parseDriveFolderHtml(folderId: String, html: String): DriveFolderListing {
+            val doc = Jsoup.parse(html)
+            val title = doc.title().trim().ifBlank { "Thư mục Google Drive" }
+            val entries = doc.select("div.flip-entry")
+
+            if (entries.isEmpty() && (
+                    html.contains("ServiceLogin", ignoreCase = true) ||
+                        html.contains("accounts.google.com", ignoreCase = true) ||
+                        title.contains("Sign in", ignoreCase = true)
+                    )
+            ) {
+                throw IllegalStateException(
+                    "Thư mục Google Drive này đang ở chế độ riêng tư. Hãy bật chia sẻ \"Bất kỳ ai có đường liên kết\" (Anyone with the link) rồi thử lại."
+                )
+            }
+
+            val items = entries.mapNotNull { entry ->
+                val link = entry.selectFirst("a[href]")
+                val href = link?.attr("href").orEmpty()
+                val rawEntryId = entry.id().removePrefix("entry-").trim()
+                val isFolder = href.contains("/folders/", ignoreCase = true)
+                val id = rawEntryId.ifBlank {
+                    DRIVE_FOLDER_REGEX.find(href)?.groupValues?.getOrNull(1)
+                        ?: DRIVE_FILE_REGEX.find(href)?.groupValues?.getOrNull(1)
+                        ?: return@mapNotNull null
+                }
+                val name = entry.selectFirst(".flip-entry-title")?.text()?.trim()
+                    ?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val modified = entry.selectFirst(".flip-entry-last-modified")?.text()?.trim().orEmpty()
+                val directUrl = if (isFolder) {
+                    "https://drive.google.com/drive/folders/$id"
+                } else {
+                    "https://drive.google.com/file/d/$id/view"
+                }
+                DriveFolderItem(
+                    id = id,
+                    name = name,
+                    isFolder = isFolder,
+                    lastModified = modified,
+                    directUrl = directUrl
+                )
+            }
+
+            // Sort folders first (natural order), then files (natural order: Chap 1 < Chap 2 < Chap 10)
+            val sorted = items.sortedWith(
+                compareByDescending<DriveFolderItem> { it.isFolder }
+                    .thenBy(NaturalSortComparator) { it.name }
+            )
+
+            return DriveFolderListing(
+                folderId = folderId,
+                folderTitle = title,
+                items = sorted
+            )
+        }
     }
 
-    suspend fun downloadAndParse(rawUrl: String): DownloadedUrlBook = withContext(Dispatchers.IO) {
+    suspend fun listPublicDriveFolder(folderUrlOrId: String): DriveFolderListing = withContext(Dispatchers.IO) {
+        val folderId = extractDriveFolderId(folderUrlOrId)
+            ?: folderUrlOrId.trim().takeIf { it.matches(Regex("[a-zA-Z0-9_\\-]{15,}")) }
+            ?: throw IllegalArgumentException("Link thư mục Google Drive không hợp lệ")
+
+        val embedUrl = "https://drive.google.com/embeddedfolderview?id=$folderId#list"
+        val request = Request.Builder()
+            .url(embedUrl)
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IllegalStateException("Không truy cập được thư mục Google Drive (HTTP ${response.code}).")
+            }
+            val html = response.body?.string().orEmpty()
+            parseDriveFolderHtml(folderId, html)
+        }
+    }
+
+    suspend fun downloadAndParse(rawUrl: String, suggestedTitleOverride: String? = null): DownloadedUrlBook = withContext(Dispatchers.IO) {
         val resolved = resolveUrl(rawUrl)
         if (resolved is ResolvedDownloadUrl.FolderOrWebPage) {
             throw IllegalArgumentException(resolved.reason)
@@ -98,10 +211,11 @@ class UrlBookDownloader(
             val bodyStream = response.body?.byteStream() ?: throw IllegalStateException("File tải về bị rỗng")
             val contentDisposition = response.header("Content-Disposition").orEmpty()
             val headerFileName = extractFilenameFromHeader(contentDisposition)
-            val fallbackTitle = headerFileName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+            val fallbackTitle = suggestedTitleOverride?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
+                ?: headerFileName?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
                 ?: target.suggestedName
 
-            // Stream directly to disk so large 20-50MB PDFs never run out of RAM on Android
+            // Stream directly to disk so large 20-50MB PDFs/CBZs never run out of RAM on Android
             val tempFile = File.createTempFile("url_book_", ".tmp", context.cacheDir)
             try {
                 tempFile.outputStream().use { out -> bodyStream.copyTo(out) }
@@ -117,12 +231,32 @@ class UrlBookDownloader(
                 val contentType = response.header("Content-Type").orEmpty().lowercase()
 
                 when {
-                    isZipMagic || contentType.contains("epub") || headerFileName?.endsWith(".epub", true) == true -> {
-                        val mediaDir = File(context.filesDir, "books/media/epub_${System.currentTimeMillis()}")
-                        DownloadedUrlBook(
-                            sourceType = BookSourceType.LOCAL_EPUB,
-                            parsedBook = EpubParser.parseFile(tempFile, fallbackTitle, mediaOutputDir = mediaDir)
-                        )
+                    isZipMagic || contentType.contains("epub") || headerFileName?.endsWith(".epub", true) == true || headerFileName?.endsWith(".cbz", true) == true -> {
+                        val isEpubArchive = runCatching {
+                            ZipFile(tempFile).use { it.getEntry("META-INF/container.xml") != null }
+                        }.getOrDefault(false)
+
+                        if (isEpubArchive) {
+                            val mediaDir = File(context.filesDir, "books/media/epub_${System.currentTimeMillis()}")
+                            DownloadedUrlBook(
+                                sourceType = BookSourceType.LOCAL_EPUB,
+                                parsedBook = EpubParser.parseFile(tempFile, fallbackTitle, mediaOutputDir = mediaDir)
+                            )
+                        } else {
+                            val comicDir = File(context.filesDir, "books/comics").apply { mkdirs() }
+                            val savedCbz = File(comicDir, "cbz_${System.currentTimeMillis()}.cbz")
+                            tempFile.copyTo(savedCbz, overwrite = true)
+                            try {
+                                DownloadedUrlBook(
+                                    sourceType = BookSourceType.LOCAL_CBZ,
+                                    parsedBook = CbzParser.parseFile(savedCbz, fallbackTitle),
+                                    savedLocalFilePath = savedCbz.absolutePath
+                                )
+                            } catch (ex: Exception) {
+                                savedCbz.delete()
+                                throw ex
+                            }
+                        }
                     }
 
                     isPdfMagic || contentType.contains("pdf") || headerFileName?.endsWith(".pdf", true) == true -> {
@@ -138,7 +272,7 @@ class UrlBookDownloader(
 
                     contentType.contains("text/html") -> {
                         throw IllegalArgumentException(
-                            "Link này trả về trang web HTML (chưa phải file EPUB/PDF trực tiếp hoặc yêu cầu đăng nhập). Hãy tải file về máy rồi mở bằng Book & Peace!"
+                            "Link này trả về trang web HTML (chưa phải file EPUB/PDF/CBZ trực tiếp hoặc yêu cầu đăng nhập)."
                         )
                     }
 

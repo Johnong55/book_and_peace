@@ -323,13 +323,25 @@ class BookRepository(
         importedCount
     }
 
-    suspend fun importFromUrl(rawUrl: String): Long = withContext(Dispatchers.IO) {
-        val downloaded = urlBookDownloader.downloadAndParse(rawUrl)
+    suspend fun browseDriveFolder(folderUrlOrId: String): com.bookandpeace.app.data.remote.DriveFolderListing =
+        urlBookDownloader.listPublicDriveFolder(folderUrlOrId)
+
+    suspend fun importFromUrl(rawUrl: String, suggestedTitle: String? = null): Long = withContext(Dispatchers.IO) {
+        val trimmedUrl = rawUrl.trim()
+        val downloaded = urlBookDownloader.downloadAndParse(trimmedUrl, suggestedTitleOverride = suggestedTitle)
+        val existing = bookDao.findBySource(downloaded.sourceType, trimmedUrl)
+        if (existing != null) return@withContext existing.id
+
+        val category = if (BookSourceType.isComic(downloaded.sourceType)) {
+            "Sách ảnh / Truyện tranh"
+        } else {
+            "Sách từ Link / Drive"
+        }
         saveParsedBook(
             parsed = downloaded.parsedBook,
-            category = "Sách từ Link / Drive",
+            category = category,
             sourceType = downloaded.sourceType,
-            sourceRef = rawUrl.trim(),
+            sourceRef = trimmedUrl,
             localFilePath = downloaded.savedLocalFilePath
         )
     }

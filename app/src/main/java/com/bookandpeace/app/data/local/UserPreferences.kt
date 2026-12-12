@@ -82,7 +82,8 @@ data class AppSettings(
     val eyeRestReminderEnabled: Boolean = true,
     val playbackSpeed: Float = 1.0f,
     val comicSeamlessStrip: Boolean = true,
-    val comicRtlSwipe: Boolean = false
+    val comicRtlSwipe: Boolean = false,
+    val savedDriveFolderUrl: String = ""
 ) {
     val hasGeminiKey: Boolean
         get() = geminiApiKey.isNotBlank()
@@ -120,6 +121,7 @@ class UserPreferences(private val context: Context) {
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val COMIC_SEAMLESS_STRIP = booleanPreferencesKey("comic_seamless_strip")
         val COMIC_RTL_SWIPE = booleanPreferencesKey("comic_rtl_swipe")
+        val SAVED_DRIVE_FOLDER_URL = stringPreferencesKey("saved_drive_folder_url")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -162,7 +164,8 @@ class UserPreferences(private val context: Context) {
             eyeRestReminderEnabled = prefs[Keys.EYE_REST_REMINDER] ?: true,
             playbackSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
             comicSeamlessStrip = prefs[Keys.COMIC_SEAMLESS_STRIP] ?: true,
-            comicRtlSwipe = prefs[Keys.COMIC_RTL_SWIPE] ?: false
+            comicRtlSwipe = prefs[Keys.COMIC_RTL_SWIPE] ?: false,
+            savedDriveFolderUrl = prefs[Keys.SAVED_DRIVE_FOLDER_URL] ?: ""
         )
     }
 
@@ -263,5 +266,9 @@ class UserPreferences(private val context: Context) {
 
     suspend fun setComicRtlSwipe(rtl: Boolean) {
         context.dataStore.edit { it[Keys.COMIC_RTL_SWIPE] = rtl }
+    }
+
+    suspend fun setSavedDriveFolderUrl(url: String) {
+        context.dataStore.edit { it[Keys.SAVED_DRIVE_FOLDER_URL] = url.trim() }
     }
 }

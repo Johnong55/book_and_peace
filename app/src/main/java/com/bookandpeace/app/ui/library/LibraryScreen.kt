@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,10 +23,15 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Link
@@ -53,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,8 +77,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.bookandpeace.app.data.AppContainer
 import com.bookandpeace.app.data.ai.ShareToGeminiHelper
+import com.bookandpeace.app.data.local.AppSettings
 import com.bookandpeace.app.data.local.BookEntity
 import com.bookandpeace.app.data.local.ScriptStatus
+import com.bookandpeace.app.data.remote.DriveFolderListing
+import com.bookandpeace.app.data.remote.UrlBookDownloader
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -86,6 +96,7 @@ fun LibraryScreen(
 ) {
     val books by container.bookRepository.bookDao.observeAllBooks().collectAsState(initial = emptyList())
     val allScripts by container.bookRepository.storyScriptDao.observeAllScripts().collectAsState(initial = emptyList())
+    val settings by container.userPreferences.settingsFlow.collectAsState(initial = AppSettings())
 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -95,6 +106,7 @@ fun LibraryScreen(
     var showImportSheet by remember { mutableStateOf(false) }
     var showUrlImportDialog by remember { mutableStateOf(false) }
     var urlInput by remember { mutableStateOf("") }
+    var driveFolderStack by remember { mutableStateOf<List<String>>(emptyList()) }
     var isImporting by remember { mutableStateOf(false) }
     var bookToDelete by remember { mutableStateOf<BookEntity?>(null) }
 
@@ -359,10 +371,23 @@ fun LibraryScreen(
                 ) {
                     Icon(Icons.Default.Link, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Nhập từ Link Google Drive / URL (.epub, .pdf)")
+                    Text("Mở Thư mục / Link Google Drive (.pdf, .cbz, .epub)")
+                }
+                if (settings.savedDriveFolderUrl.isNotBlank()) {
+                    FilledTonalButton(
+                        onClick = {
+                            showImportSheet = false
+                            driveFolderStack = listOf(settings.savedDriveFolderUrl)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CloudQueue, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Mở lại kho Google Drive đã lưu")
+                    }
                 }
                 Text(
-                    "Mẹo Sách Ảnh: Chọn thư mục gốc chứa các thư mục con từng chương (Chap 1, Chap 2, ...) hoặc nhiều file .cbz để gom thành 1 bộ đọc mượt cả 2 chế độ Bấm phải & Lướt dọc Webtoon!",
+                    "Mẹo: Bạn có thể dán thẳng link Thư mục Google Drive (chứa hàng trăm file PDF/CBZ/EPUB) để duyệt & tải đọc ngay trong app!",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -374,18 +399,18 @@ fun LibraryScreen(
     if (showUrlImportDialog) {
         AlertDialog(
             onDismissRequest = { showUrlImportDialog = false },
-            title = { Text("Tải sách từ Google Drive / URL") },
+            title = { Text("Mở Thư mục / Link Google Drive") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Dán link file Google Drive công khai (drive.google.com/file/d/...), link Google Docs, hoặc link trực tiếp file .epub / .pdf / .txt.",
+                        "Dán link Thư mục Google Drive công khai (drive.google.com/drive/folders/...) để duyệt kho sách ngay trong app, hoặc dán link trực tiếp file .pdf / .cbz / .epub / .txt.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("https://drive.google.com/file/d/...") },
+                        placeholder = { Text("https://drive.google.com/drive/folders/...") },
                         singleLine = true,
                         trailingIcon = {
                             IconButton(onClick = {
@@ -403,27 +428,245 @@ fun LibraryScreen(
                         val targetUrl = urlInput.trim()
                         if (targetUrl.isNotBlank()) {
                             showUrlImportDialog = false
-                            scope.launch {
-                                isImporting = true
-                                runCatching { container.bookRepository.importFromUrl(targetUrl) }
-                                    .onSuccess { newBookId ->
-                                        urlInput = ""
-                                        snackbarHostState.showSnackbar("Đã tải sách từ link vào Tủ sách!")
-                                        onOpenReader(newBookId)
-                                    }
-                                    .onFailure { ex ->
-                                        snackbarHostState.showSnackbar(ex.localizedMessage ?: "Không tải được link này")
-                                    }
-                                isImporting = false
+                            if (UrlBookDownloader.extractDriveFolderId(targetUrl) != null) {
+                                scope.launch { container.userPreferences.setSavedDriveFolderUrl(targetUrl) }
+                                driveFolderStack = listOf(targetUrl)
+                                urlInput = ""
+                            } else {
+                                scope.launch {
+                                    isImporting = true
+                                    runCatching { container.bookRepository.importFromUrl(targetUrl) }
+                                        .onSuccess { newBookId ->
+                                            urlInput = ""
+                                            snackbarHostState.showSnackbar("Đã tải sách từ link vào Tủ sách!")
+                                            onOpenReader(newBookId)
+                                        }
+                                        .onFailure { ex ->
+                                            snackbarHostState.showSnackbar(ex.localizedMessage ?: "Không tải được link này")
+                                        }
+                                    isImporting = false
+                                }
                             }
                         }
                     }
-                ) { Text("Tải về") }
+                ) { Text("Mở / Tải về") }
             },
             dismissButton = {
                 TextButton(onClick = { showUrlImportDialog = false }) { Text("Hủy") }
             }
         )
+    }
+
+    if (driveFolderStack.isNotEmpty()) {
+        val currentFolderUrl = driveFolderStack.last()
+        val downloadedBySourceRef = remember(books) { books.associateBy { it.sourceRef } }
+        ModalBottomSheet(onDismissRequest = { driveFolderStack = emptyList() }) {
+            var listing by remember(currentFolderUrl) { mutableStateOf<DriveFolderListing?>(null) }
+            var isLoadingFolder by remember(currentFolderUrl) { mutableStateOf(true) }
+            var folderError by remember(currentFolderUrl) { mutableStateOf<String?>(null) }
+            var driveQuery by remember(currentFolderUrl) { mutableStateOf("") }
+            var downloadingItemId by remember { mutableStateOf<String?>(null) }
+
+            LaunchedEffect(currentFolderUrl) {
+                isLoadingFolder = true
+                folderError = null
+                runCatching { container.bookRepository.browseDriveFolder(currentFolderUrl) }
+                    .onSuccess { listing = it }
+                    .onFailure { folderError = it.localizedMessage ?: "Không tải được danh sách thư mục Drive" }
+                isLoadingFolder = false
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (driveFolderStack.size > 1) {
+                        IconButton(onClick = { driveFolderStack = driveFolderStack.dropLast(1) }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Thư mục trước")
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = listing?.folderTitle ?: "Kho Google Drive",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        listing?.let {
+                            Text(
+                                text = "${it.items.size} mục — chạm vào file để tải & đọc ngay",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (listing != null && listing!!.items.size > 6) {
+                    OutlinedTextField(
+                        value = driveQuery,
+                        onValueChange = { driveQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("Tìm sách / truyện trong thư mục...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
+
+                when {
+                    isLoadingFolder -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(220.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator()
+                                Text("Đang tải danh sách kho Google Drive...", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
+
+                    folderError != null -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 24.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = folderError!!,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    else -> {
+                        val visibleItems = remember(listing, driveQuery) {
+                            val all = listing?.items.orEmpty()
+                            if (driveQuery.isBlank()) all
+                            else all.filter { it.name.contains(driveQuery.trim(), ignoreCase = true) }
+                        }
+
+                        if (visibleItems.isEmpty()) {
+                            Text(
+                                text = "Không tìm thấy file phù hợp.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 24.dp)
+                            )
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 440.dp)
+                            ) {
+                                items(visibleItems, key = { it.id }) { item ->
+                                    val existingBook = downloadedBySourceRef[item.directUrl]
+                                    val isThisDownloading = downloadingItemId == item.id
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable(enabled = downloadingItemId == null) {
+                                                if (item.isFolder) {
+                                                    driveFolderStack = driveFolderStack + item.directUrl
+                                                } else if (existingBook != null) {
+                                                    driveFolderStack = emptyList()
+                                                    onOpenReader(existingBook.id)
+                                                } else if (item.isSupportedBook) {
+                                                    scope.launch {
+                                                        downloadingItemId = item.id
+                                                        runCatching {
+                                                            container.bookRepository.importFromUrl(
+                                                                rawUrl = item.directUrl,
+                                                                suggestedTitle = item.name
+                                                            )
+                                                        }.onSuccess { newBookId ->
+                                                            downloadingItemId = null
+                                                            driveFolderStack = emptyList()
+                                                            snackbarHostState.showSnackbar("Đã tải \"${item.name.substringBeforeLast('.')}\"!")
+                                                            onOpenReader(newBookId)
+                                                        }.onFailure { ex ->
+                                                            downloadingItemId = null
+                                                            snackbarHostState.showSnackbar(
+                                                                ex.localizedMessage ?: "Không tải được ${item.name}"
+                                                            )
+                                                        }
+                                                    }
+                                                } else {
+                                                    scope.launch {
+                                                        snackbarHostState.showSnackbar("Định dạng chưa hỗ trợ: ${item.name}")
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 10.dp, horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (item.isFolder) Icons.Default.Folder else Icons.Default.Description,
+                                            contentDescription = null,
+                                            tint = if (item.isFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = item.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (item.isFolder || existingBook != null) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val meta = when {
+                                                item.isFolder -> "Thư mục con"
+                                                existingBook != null -> "Đã có trong Tủ sách • Chạm để đọc ngay"
+                                                item.extension.isNotBlank() -> item.extension.uppercase() +
+                                                    if (item.lastModified.isNotBlank()) " • ${item.lastModified}" else ""
+                                                else -> item.lastModified
+                                            }
+                                            if (meta.isNotBlank()) {
+                                                Text(
+                                                    text = meta,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (existingBook != null) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        if (isThisDownloading) {
+                                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        } else if (!item.isFolder && existingBook == null && item.isSupportedBook) {
+                                            Icon(
+                                                Icons.Default.Download,
+                                                contentDescription = "Tải về",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
     }
 
     bookToDelete?.let { target ->

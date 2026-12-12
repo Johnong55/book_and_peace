@@ -55,6 +55,8 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.RemoveRedEye
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.SwipeVertical
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.WaterDrop
@@ -69,6 +71,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.SnackbarHost
@@ -111,6 +114,7 @@ import com.bookandpeace.app.data.local.PageTurnStyle
 import com.bookandpeace.app.data.local.ReaderThemeMode
 import com.bookandpeace.app.data.local.ReadingScrollMode
 import com.bookandpeace.app.data.parser.EpubParser
+import com.bookandpeace.app.data.parser.QuickChapterFilter
 import com.bookandpeace.app.ui.theme.ReaderPalette
 import com.bookandpeace.app.ui.theme.readerPaletteFor
 import kotlinx.coroutines.Dispatchers
@@ -245,6 +249,7 @@ fun ReaderScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val config = LocalConfiguration.current
 
+    val isComicBook = remember(book?.sourceType) { BookSourceType.isComic(book?.sourceType) }
     val hasNativePdf = remember(book?.sourceType, book?.localFilePath) {
         book?.sourceType == BookSourceType.LOCAL_PDF &&
             !book?.localFilePath.isNullOrBlank() &&
@@ -256,7 +261,7 @@ fun ReaderScreen(
     var initializedProgress by remember(bookId) { mutableStateOf(false) }
     var currentChapter by remember(bookId) { mutableStateOf<ChapterEntity?>(null) }
 
-    // Page & vertical-feed tracking for both Text and PDF modes
+    // Page & vertical-feed tracking for Text, Comic, and PDF modes
     var textCurrentPage by remember(bookId) { mutableIntStateOf(0) }
     var textTotalPages by remember(bookId) { mutableIntStateOf(1) }
     var pendingPageTarget by remember(bookId) { mutableIntStateOf(0) } // -1 means jump to last page of chapter
@@ -264,6 +269,11 @@ fun ReaderScreen(
     var scrollChapterFraction by remember(bookId) { mutableFloatStateOf(0.05f) }
     var feedJumpSession by remember(bookId) { mutableIntStateOf(0) }
     var feedInitialBlockIndex by remember(bookId) { mutableIntStateOf(0) }
+
+    var comicCurrentPage by remember(bookId) { mutableIntStateOf(0) }
+    var comicTotalPages by remember(bookId) { mutableIntStateOf(1) }
+    var comicZoomScale by remember(bookId) { mutableFloatStateOf(1f) }
+    var pendingComicScrubPage by remember(bookId) { mutableStateOf<Int?>(null) }
 
     var pdfCurrentPage by remember(bookId) { mutableIntStateOf(0) }
     var pdfTotalPages by remember(bookId) { mutableIntStateOf(0) }
@@ -286,11 +296,15 @@ fun ReaderScreen(
         showTapGuide = false
     }
 
-    LaunchedEffect(book?.id, chapterHeaders.size, hasNativePdf) {
+    LaunchedEffect(book?.id, chapterHeaders.size, hasNativePdf, isComicBook) {
         val loadedBook = book ?: return@LaunchedEffect
         if (!initializedProgress) {
             if (hasNativePdf) {
                 pdfCurrentPage = loadedBook.currentScrollOffset.coerceAtLeast(0)
+            } else if (isComicBook) {
+                comicCurrentPage = loadedBook.currentScrollOffset.coerceAtLeast(0)
+                feedInitialBlockIndex = loadedBook.currentScrollOffset.coerceAtLeast(0)
+                feedJumpSession++
             } else {
                 pendingPageTarget = loadedBook.currentScrollOffset.coerceAtLeast(0)
                 feedInitialBlockIndex = loadedBook.currentScrollOffset.coerceAtLeast(0)
@@ -304,8 +318,8 @@ fun ReaderScreen(
     }
 
     // Load active chapter on Dispatchers.IO -> instant open, zero click lag
-    LaunchedEffect(bookId, currentChapterIndex, chapterHeaders.size) {
-        if (chapterHeaders.isNotEmpty()) {
+    LaunchedEffect(bookId, currentChapterIndex, chapterHeaders.size, isComicBook) {
+        if (!isComicBook && chapterHeaders.isNotEmpty()) {
             val ch = withContext(Dispatchers.IO) {
                 container.bookRepository.chapterDao.getChapter(bookId, currentChapterIndex)
             }
@@ -372,10 +386,11 @@ fun ReaderScreen(
         settings.readerLineHeightMultiplier,
         settings.readerHorizontalMarginDp,
         settings.readerPaginatedMode,
-        useVisualPdfMode
+        useVisualPdfMode,
+        isComicBook
     ) {
         val ch = currentChapter ?: return@LaunchedEffect
-        if (useVisualPdfMode) return@LaunchedEffect
+        if (useVisualPdfMode || isComicBook) return@LaunchedEffect
         val parsed = withContext(Dispatchers.Default) { parseChapterBlocks(ch) }
         blocks = parsed
         if (settings.readerPaginatedMode) {
@@ -400,7 +415,10 @@ fun ReaderScreen(
         val previous = lastAppliedScrollMode
         val current = settings.readingScrollMode
         if (previous != null && previous != current) {
-            if (useVisualPdfMode) {
+            if (isComicBook) {
+                feedInitialBlockIndex = comicCurrentPage
+                feedJumpSession++
+            } else if (useVisualPdfMode) {
                 if (current == ReadingScrollMode.VERTICAL_FEED) {
                     pendingPdfVerticalPage = pdfCurrentPage
                 } else {
@@ -440,7 +458,9 @@ fun ReaderScreen(
         if (chapterHeaders.isEmpty()) return
         val clamped = targetIndex.coerceIn(0, chapterHeaders.lastIndex)
         pendingPageTarget = if (openAtLastPage) -1 else 0
-        feedInitialBlockIndex = 0
+        feedInitialBlockIndex = if (openAtLastPage && isComicBook) -1 else 0
+        comicCurrentPage = 0
+        comicZoomScale = 1f
         scrollChapterFraction = 0.02f
         currentChapterIndex = clamped
         feedJumpSession++
@@ -480,6 +500,9 @@ fun ReaderScreen(
     }
 
     val progressFraction = remember(
+        isComicBook,
+        comicCurrentPage,
+        comicTotalPages,
         useVisualPdfMode,
         pdfCurrentPage,
         pdfTotalPages,
@@ -492,6 +515,10 @@ fun ReaderScreen(
     ) {
         if (useVisualPdfMode && pdfTotalPages > 0) {
             (pdfCurrentPage + 1).toFloat() / pdfTotalPages.toFloat()
+        } else if (isComicBook && chapterHeaders.isNotEmpty()) {
+            val chapterShare = 1f / chapterHeaders.size.toFloat()
+            val intraChapter = (comicCurrentPage + 1).toFloat() / comicTotalPages.coerceAtLeast(1).toFloat()
+            ((currentChapterIndex + intraChapter) * chapterShare).coerceIn(0f, 1f)
         } else if (chapterHeaders.isNotEmpty()) {
             val chapterShare = 1f / chapterHeaders.size.toFloat()
             val intraChapter = if (settings.readerPaginatedMode && textTotalPages > 0) {
@@ -511,7 +538,53 @@ fun ReaderScreen(
         // =========================================================================
         // LAYER 1: FULL-SCREEN READING CANVAS (Never jumps when menus toggle!)
         // =========================================================================
-        if (useVisualPdfMode && hasNativePdf) {
+        if (isComicBook) {
+            if (chapterHeaders.isEmpty() || !initializedProgress) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), color = palette.accent)
+                }
+            } else {
+                ComicBookReaderCanvas(
+                    bookId = bookId,
+                    bookTitle = book?.title.orEmpty(),
+                    chapterHeaders = chapterHeaders,
+                    currentChapterIndex = currentChapterIndex,
+                    initialPageIndex = feedInitialBlockIndex,
+                    jumpSessionKey = feedJumpSession,
+                    pendingScrubPage = pendingComicScrubPage,
+                    zoomScale = comicZoomScale,
+                    onZoomScaleChange = { comicZoomScale = it },
+                    chapterLoader = { idx ->
+                        container.bookRepository.chapterDao.getChapter(bookId, idx)
+                    },
+                    settings = settings,
+                    palette = palette,
+                    haptics = haptics,
+                    soundEngine = soundEngine,
+                    onInteractionStart = {
+                        showTapGuide = false
+                        if (barsVisible) barsVisible = false
+                    },
+                    onTapToggleMenu = {
+                        showTapGuide = false
+                        haptics.onUiTick()
+                        barsVisible = !barsVisible
+                    },
+                    onProgressChanged = { chIdx, pageIdx, totalInChapter ->
+                        if (currentChapterIndex != chIdx) {
+                            currentChapterIndex = chIdx
+                        }
+                        comicCurrentPage = pageIdx
+                        comicTotalPages = totalInChapter.coerceAtLeast(1)
+                        saveTextProgress(chIdx, pageIdx, debounced = true)
+                    },
+                    onScrubConsumed = { pendingComicScrubPage = null },
+                    onBoundaryPrevChapter = { goToPrevChapter(openAtLastPage = true) },
+                    onBoundaryNextChapter = { goToNextChapter() },
+                    onJumpToChapterExplicitly = { target -> jumpToChapterExplicitly(target, openAtLastPage = false) }
+                )
+            }
+        } else if (useVisualPdfMode && hasNativePdf) {
             PdfBookPagerCanvas(
                 engine = pdfEngine,
                 pdfFilePath = book!!.localFilePath!!,
@@ -700,7 +773,9 @@ fun ReaderScreen(
                             ?: currentChapter?.title
                             ?: "Chương ${currentChapterIndex + 1}"
                     }
-                    val rightLabel = if (useVisualPdfMode && pdfTotalPages > 0) {
+                    val rightLabel = if (isComicBook) {
+                        "Trang ${comicCurrentPage + 1}/$comicTotalPages  •  Ch.${currentChapterIndex + 1}/${chapterHeaders.size.coerceAtLeast(1)}"
+                    } else if (useVisualPdfMode && pdfTotalPages > 0) {
                         "Trang ${pdfCurrentPage + 1}/$pdfTotalPages  •  ${(progressFraction * 100).roundToInt()}%"
                     } else if (settings.readerPaginatedMode) {
                         "Trang ${textCurrentPage + 1}/$textTotalPages  •  ${(progressFraction * 100).roundToInt()}%"
@@ -808,7 +883,9 @@ fun ReaderScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            val subtitle = if (useVisualPdfMode && pdfTotalPages > 0) {
+                            val subtitle = if (isComicBook && chapterHeaders.isNotEmpty()) {
+                                "Sách ảnh • Chương ${currentChapterIndex + 1}/${chapterHeaders.size} • Trang ${comicCurrentPage + 1}/$comicTotalPages"
+                            } else if (useVisualPdfMode && pdfTotalPages > 0) {
                                 "Trang gốc PDF • ${pdfCurrentPage + 1}/$pdfTotalPages"
                             } else if (chapterHeaders.isNotEmpty()) {
                                 "Chương ${currentChapterIndex + 1}/${chapterHeaders.size}" +
@@ -860,15 +937,30 @@ fun ReaderScreen(
                         if (!useVisualPdfMode) {
                             IconButton(
                                 onClick = {
-                                    currentChapter?.let { ch ->
-                                        scope.launch {
-                                            container.bookRepository.saveBookmark(
-                                                bookId = bookId,
-                                                chapterIndex = currentChapterIndex,
-                                                chapterTitle = ch.title,
-                                                excerpt = ch.content.take(180)
-                                            )
-                                            snackbarHostState.showSnackbar("Đã đánh dấu: ${ch.title}")
+                                    if (isComicBook) {
+                                        val header = chapterHeaders.getOrNull(currentChapterIndex)
+                                        if (header != null) {
+                                            scope.launch {
+                                                container.bookRepository.saveBookmark(
+                                                    bookId = bookId,
+                                                    chapterIndex = currentChapterIndex,
+                                                    chapterTitle = header.title,
+                                                    excerpt = "Sách ảnh • Trang ${comicCurrentPage + 1}/$comicTotalPages"
+                                                )
+                                                snackbarHostState.showSnackbar("Đã đánh dấu: ${header.title}")
+                                            }
+                                        }
+                                    } else {
+                                        currentChapter?.let { ch ->
+                                            scope.launch {
+                                                container.bookRepository.saveBookmark(
+                                                    bookId = bookId,
+                                                    chapterIndex = currentChapterIndex,
+                                                    chapterTitle = ch.title,
+                                                    excerpt = ch.content.take(180)
+                                                )
+                                                snackbarHostState.showSnackbar("Đã đánh dấu: ${ch.title}")
+                                            }
                                         }
                                     }
                                 }
@@ -909,7 +1001,98 @@ fun ReaderScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (useVisualPdfMode && pdfTotalPages > 0) {
+                    if (isComicBook) {
+                        // Comic Mode: Chapter arrows + Page scrubber + Zoom cycle pill
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                enabled = currentChapterIndex > 0,
+                                onClick = { goToPrevChapter(openAtLastPage = false) }
+                            ) {
+                                Icon(
+                                    Icons.Default.ChevronLeft,
+                                    contentDescription = "Chương trước",
+                                    tint = if (currentChapterIndex > 0) palette.text else palette.secondaryText.copy(alpha = 0.35f)
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = chapterHeaders.getOrNull(currentChapterIndex)?.title
+                                        ?: "Chương ${currentChapterIndex + 1}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Trang ${comicCurrentPage + 1}/$comicTotalPages  •  Chương ${currentChapterIndex + 1}/${chapterHeaders.size.coerceAtLeast(1)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.secondaryText
+                                )
+                            }
+                            Surface(
+                                color = palette.accentContainer,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable {
+                                        comicZoomScale = when {
+                                            comicZoomScale < 1.3f -> 1.6f
+                                            comicZoomScale < 1.9f -> 2.15f
+                                            else -> 1.0f
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ZoomIn,
+                                        contentDescription = "Phóng to tranh",
+                                        tint = palette.onAccentContainer,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = String.format("%.1fx", comicZoomScale),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.onAccentContainer
+                                    )
+                                }
+                            }
+                            IconButton(
+                                enabled = currentChapterIndex < chapterHeaders.lastIndex,
+                                onClick = { goToNextChapter() }
+                            ) {
+                                Icon(
+                                    Icons.Default.ChevronRight,
+                                    contentDescription = "Chương sau",
+                                    tint = if (currentChapterIndex < chapterHeaders.lastIndex) palette.text else palette.secondaryText.copy(alpha = 0.35f)
+                                )
+                            }
+                        }
+                        if (comicTotalPages > 1) {
+                            var comicScrubVal by remember(comicCurrentPage, currentChapterIndex) {
+                                mutableIntStateOf(comicCurrentPage)
+                            }
+                            Slider(
+                                value = comicScrubVal.toFloat().coerceIn(0f, (comicTotalPages - 1).toFloat()),
+                                onValueChange = { comicScrubVal = it.roundToInt().coerceIn(0, comicTotalPages - 1) },
+                                onValueChangeFinished = { pendingComicScrubPage = comicScrubVal },
+                                valueRange = 0f..(comicTotalPages - 1).toFloat(),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = palette.accent,
+                                    activeTrackColor = palette.accent
+                                )
+                            )
+                        }
+                    } else if (useVisualPdfMode && pdfTotalPages > 0) {
                         // PDF Page Scrubber + Zoom cycle pill
                         var sliderVal by remember(pdfCurrentPage) { mutableIntStateOf(pdfCurrentPage) }
                         Row(
@@ -1069,7 +1252,7 @@ fun ReaderScreen(
                         }
                         ReaderQuickAction(
                             icon = Icons.Default.RemoveRedEye,
-                            label = "Chữ & Mắt",
+                            label = if (isComicBook) "Hiển thị" else "Chữ & Mắt",
                             tint = palette.text,
                             onClick = {
                                 haptics.onUiTick()
@@ -1100,12 +1283,14 @@ fun ReaderScreen(
                                 scope.launch { container.userPreferences.setReaderTheme(nextTheme) }
                             }
                         )
-                        ReaderQuickAction(
-                            icon = Icons.Default.AutoAwesome,
-                            label = "Kể Chuyện",
-                            tint = palette.secondaryAccent,
-                            onClick = { onOpenStoryteller(bookId) }
-                        )
+                        if (!isComicBook) {
+                            ReaderQuickAction(
+                                icon = Icons.Default.AutoAwesome,
+                                label = "Kể Chuyện",
+                                tint = palette.secondaryAccent,
+                                onClick = { onOpenStoryteller(bookId) }
+                            )
+                        }
                     }
                 }
             }
@@ -1122,19 +1307,59 @@ fun ReaderScreen(
     }
 
     // =========================================================================
-    // TABLE OF CONTENTS & BOOKMARKS SHEET
+    // TABLE OF CONTENTS & BOOKMARKS SHEET (Instant Search + Sort for 1,000+ chapters)
     // =========================================================================
     if (showTocSheet) {
         ModalBottomSheet(onDismissRequest = { showTocSheet = false }) {
+            var tocQuery by remember { mutableStateOf("") }
+            var tocNewestFirst by remember { mutableStateOf(false) }
+            val filteredChapters = remember(chapterHeaders, tocQuery, tocNewestFirst) {
+                QuickChapterFilter.filter(chapterHeaders, tocQuery, tocNewestFirst)
+            }
+            val tocListState = rememberLazyListState(
+                initialFirstVisibleItemIndex = currentChapterIndex.coerceIn(0, (chapterHeaders.size - 1).coerceAtLeast(0))
+            )
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
             ) {
-                Text("Mục lục (${chapterHeaders.size} chương)", style = MaterialTheme.typography.titleLarge)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Mục lục (${chapterHeaders.size} chương)", style = MaterialTheme.typography.titleLarge)
+                    if (chapterHeaders.size > 5) {
+                        FilterChip(
+                            selected = tocNewestFirst,
+                            onClick = { tocNewestFirst = !tocNewestFirst },
+                            leadingIcon = {
+                                Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(if (tocNewestFirst) "Mới → Cũ" else "Cũ → Mới") }
+                        )
+                    }
+                }
+                if (chapterHeaders.size > 10) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = tocQuery,
+                        onValueChange = { tocQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("Tìm nhanh chương hoặc nhập số (vd: 500)...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
-                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
-                    itemsIndexed(chapterHeaders, key = { _, ch -> ch.id }) { idx, ch ->
+                LazyColumn(
+                    state = tocListState,
+                    modifier = Modifier.heightIn(max = 420.dp)
+                ) {
+                    items(filteredChapters, key = { (_, ch) -> ch.id }) { (idx, ch) ->
                         val isCurrent = idx == currentChapterIndex
                         Row(
                             modifier = Modifier
@@ -1153,15 +1378,23 @@ fun ReaderScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
+                                text = "${idx + 1}. ",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
                                 text = ch.title,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
                     }
-                    if (bookmarks.isNotEmpty()) {
+                    if (tocQuery.isBlank() && bookmarks.isNotEmpty()) {
                         item {
                             Spacer(Modifier.height(14.dp))
                             Text("Đã đánh dấu (${bookmarks.size})", style = MaterialTheme.typography.titleMedium)
@@ -1220,7 +1453,7 @@ fun ReaderScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
-                // 2. Reading Mode Selector (Works for BOTH Text & PDF!)
+                // 2. Reading Mode Selector (Works for Text, Comic & PDF!)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Chế độ đọc (2 kiểu)", style = MaterialTheme.typography.titleSmall)
                     ReadingModeCardsRow(
@@ -1228,7 +1461,51 @@ fun ReaderScreen(
                         onSelect = { mode -> switchReadingMode(mode) }
                     )
 
-                    if (settings.readingScrollMode == ReadingScrollMode.TAP_RIGHT_PAGE) {
+                    if (isComicBook) {
+                        if (settings.readingScrollMode == ReadingScrollMode.VERTICAL_FEED) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Ghép ảnh liền mạch Webtoon", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "Bỏ khe hở giữa các trang ảnh khi lướt dọc",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.comicSeamlessStrip,
+                                    onCheckedChange = { seamless ->
+                                        scope.launch { container.userPreferences.setComicSeamlessStrip(seamless) }
+                                    }
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Vuốt kiểu Manga (Phải → Trái)", style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        "Đảo chiều vuốt trang ngang theo chuẩn truyện tranh Nhật",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.comicRtlSwipe,
+                                    onCheckedChange = { rtl ->
+                                        scope.launch { container.userPreferences.setComicRtlSwipe(rtl) }
+                                    }
+                                )
+                            }
+                        }
+                    } else if (settings.readingScrollMode == ReadingScrollMode.TAP_RIGHT_PAGE) {
                         Text("Hiệu ứng khi bấm lật trang", style = MaterialTheme.typography.labelLarge)
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             PageTurnStyle.entries.forEach { style ->
@@ -1275,7 +1552,7 @@ fun ReaderScreen(
                     }
                 }
 
-                if (!useVisualPdfMode) {
+                if (!useVisualPdfMode && !isComicBook) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
                     // 3. Easy A- / A+ Font Size Stepper

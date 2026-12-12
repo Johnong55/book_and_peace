@@ -1,6 +1,7 @@
 package com.bookandpeace.app.data
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
@@ -13,9 +14,13 @@ import com.bookandpeace.app.data.local.ChapterEntity
 import com.bookandpeace.app.data.local.OpdsSourceEntity
 import com.bookandpeace.app.data.local.ScriptStatus
 import com.bookandpeace.app.data.local.StoryScriptEntity
+import com.bookandpeace.app.data.parser.CbzParser
+import com.bookandpeace.app.data.parser.ComicBookParser
 import com.bookandpeace.app.data.parser.EpubParser
 import com.bookandpeace.app.data.parser.LocalBookImporter
+import com.bookandpeace.app.data.parser.NaturalSortComparator
 import com.bookandpeace.app.data.parser.ParsedBook
+import com.bookandpeace.app.data.parser.ParsedChapter
 import com.bookandpeace.app.data.parser.PdfParser
 import com.bookandpeace.app.data.parser.TxtParser
 import com.bookandpeace.app.data.remote.GutendexClient
@@ -68,6 +73,21 @@ class BookRepository(
 
         var persistedFilePath: String? = null
         val (sourceType, parsed) = when (ext) {
+            "cbz", "zip" -> {
+                val comicDir = File(context.filesDir, "books/comics").apply { mkdirs() }
+                val savedCbz = File(comicDir, "cbz_${System.currentTimeMillis()}.cbz")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    savedCbz.outputStream().use { output -> input.copyTo(output) }
+                } ?: throw IllegalArgumentException("Không mở được file sách ảnh CBZ")
+                persistedFilePath = savedCbz.absolutePath
+                try {
+                    BookSourceType.LOCAL_CBZ to CbzParser.parseFile(savedCbz, titleFallback)
+                } catch (ex: Exception) {
+                    savedCbz.delete()
+                    throw ex
+                }
+            }
+
             "epub" -> {
                 val temp = LocalBookImporter.copyUriToTempFile(context, uri, "epub")
                 val mediaDir = File(context.filesDir, "books/media/epub_${System.currentTimeMillis()}")
@@ -97,6 +117,21 @@ class BookRepository(
             else -> {
                 val mime = context.contentResolver.getType(uri).orEmpty()
                 when {
+                    mime.contains("comicbook", true) || mime.contains("cbz", true) || mime.contains("zip", true) -> {
+                        val comicDir = File(context.filesDir, "books/comics").apply { mkdirs() }
+                        val savedCbz = File(comicDir, "cbz_${System.currentTimeMillis()}.cbz")
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            savedCbz.outputStream().use { output -> input.copyTo(output) }
+                        } ?: throw IllegalArgumentException("Không mở được file sách ảnh CBZ")
+                        persistedFilePath = savedCbz.absolutePath
+                        try {
+                            BookSourceType.LOCAL_CBZ to CbzParser.parseFile(savedCbz, titleFallback)
+                        } catch (ex: Exception) {
+                            savedCbz.delete()
+                            throw ex
+                        }
+                    }
+
                     mime.contains("epub", true) -> {
                         val temp = LocalBookImporter.copyUriToTempFile(context, uri, "epub")
                         val mediaDir = File(context.filesDir, "books/media/epub_${System.currentTimeMillis()}")
@@ -119,21 +154,149 @@ class BookRepository(
 
                     else -> {
                         val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                            ?: throw IllegalArgumentException("Định dạng file không hỗ trợ ($displayName). Hãy chọn .epub, .pdf hoặc .txt")
+                            ?: throw IllegalArgumentException("Định dạng file không hỗ trợ ($displayName). Hãy chọn .epub, .pdf, .cbz hoặc .txt")
                         BookSourceType.LOCAL_TXT to TxtParser.parseText(text, titleFallback)
                     }
                 }
             }
         }
 
+        val category = if (BookSourceType.isComic(sourceType)) "Sách ảnh / Truyện tranh" else "Sách cá nhân"
         saveParsedBook(
             parsed = parsed,
-            category = "Sách cá nhân",
+            category = category,
             sourceType = sourceType,
             sourceRef = uri.toString(),
             localFilePath = persistedFilePath
         )
     }
+
+    /**
+     * Imports an entire comic / picture-book folder (supporting 1,000+ chapters) as a single book:
+     * - Subfolders of images (e.g. Series/Chap 1, Chap 2, ..., Chap 1158 containing jpg/png/webp)
+     * - Multiple .cbz files inside a folder (e.g. Series/Chap 001.cbz, Chap 002.cbz, ...)
+     * - A single folder directly containing image files (jpg, png, webp)
+     */
+    suspend fun importComicFolderUri(treeUri: Uri): Long = withContext(Dispatchers.IO) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        val root = DocumentFile.fromTreeUri(context, treeUri)
+            ?: throw IllegalArgumentException("Không truy cập được thư mục sách ảnh")
+        val bookTitle = root.name?.trim().takeIf { !it.isNullOrBlank() } ?: "Bộ sách ảnh"
+
+        val children = root.listFiles()
+        val subDirs = children
+            .filter { it.isDirectory && !(it.name.orEmpty().startsWith(".")) }
+            .sortedWith(compareBy(NaturalSortComparator) { it.name.orEmpty() })
+        val directCbzFiles = children
+            .filter {
+                it.isFile && (
+                    it.name.orEmpty().endsWith(".cbz", ignoreCase = true) ||
+                        it.name.orEmpty().endsWith(".zip", ignoreCase = true)
+                    )
+            }
+            .sortedWith(compareBy(NaturalSortComparator) { it.name.orEmpty() })
+        val directImages = children
+            .filter { it.isFile && ComicBookParser.isImageFileName(it.name.orEmpty()) }
+            .sortedWith(compareBy(NaturalSortComparator) { it.name.orEmpty() })
+
+        val chapters = mutableListOf<ParsedChapter>()
+        var totalPages = 0
+        var coverBytes: ByteArray? = null
+        var persistedLocalPath: String? = null
+        var resolvedSourceType = BookSourceType.LOCAL_COMIC_FOLDER
+
+        // Case 1: Subfolders of chapter images (unlimited chapters, zero copying to internal storage)
+        if (subDirs.isNotEmpty()) {
+            for (subDir in subDirs) {
+                val chapterImages = subDir.listFiles()
+                    .filter { it.isFile && ComicBookParser.isImageFileName(it.name.orEmpty()) }
+                    .sortedWith(compareBy(NaturalSortComparator) { it.name.orEmpty() })
+                if (chapterImages.isEmpty()) continue
+
+                if (coverBytes == null) {
+                    coverBytes = readSmallImageBytes(chapterImages.first().uri)
+                }
+                val encodedPages = chapterImages.joinToString("\n") { img ->
+                    ComicBookParser.encodeUriRef(img.uri.toString())
+                }
+                val chTitle = subDir.name?.trim().takeIf { !it.isNullOrBlank() } ?: "Chương ${chapters.size + 1}"
+                chapters.add(ParsedChapter(title = chTitle, content = encodedPages))
+                totalPages += chapterImages.size
+            }
+        }
+
+        // Case 2: Multiple .cbz files in the folder -> combine into one unified multi-chapter series
+        if (chapters.isEmpty() && directCbzFiles.isNotEmpty()) {
+            val seriesDir = File(context.filesDir, "books/comics/series_${System.currentTimeMillis()}").apply { mkdirs() }
+            persistedLocalPath = seriesDir.absolutePath
+            resolvedSourceType = BookSourceType.LOCAL_CBZ
+
+            directCbzFiles.forEachIndexed { idx, cbzDoc ->
+                val safeName = "ch_${String.format("%05d", idx)}.cbz"
+                val destFile = File(seriesDir, safeName)
+                runCatching {
+                    context.contentResolver.openInputStream(cbzDoc.uri)?.use { input ->
+                        destFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    val fallbackChName = cbzDoc.name.orEmpty().substringBeforeLast('.').ifBlank { "Chương ${idx + 1}" }
+                    val parsedCbz = CbzParser.parseFile(destFile, fallbackChName)
+                    if (coverBytes == null) coverBytes = parsedCbz.coverBytes
+                    parsedCbz.chapters.forEach { ch ->
+                        chapters.add(ch)
+                        totalPages += ch.content.lines().count { it.isNotBlank() }
+                    }
+                }.onFailure {
+                    destFile.delete()
+                }
+            }
+            if (chapters.isEmpty()) {
+                seriesDir.deleteRecursively()
+            }
+        }
+
+        // Case 3: Direct images inside root folder -> single chapter picture book
+        if (chapters.isEmpty() && directImages.isNotEmpty()) {
+            coverBytes = readSmallImageBytes(directImages.first().uri)
+            val encodedPages = directImages.joinToString("\n") { img ->
+                ComicBookParser.encodeUriRef(img.uri.toString())
+            }
+            chapters.add(ParsedChapter(title = bookTitle, content = encodedPages))
+            totalPages = directImages.size
+        }
+
+        if (chapters.isEmpty()) {
+            throw IllegalArgumentException(
+                "Thư mục này không có ảnh (.jpg, .png, .webp) hay file .cbz nào. Hãy chọn thư mục chứa các chương truyện ảnh."
+            )
+        }
+
+        saveParsedBook(
+            parsed = ParsedBook(
+                title = bookTitle,
+                author = "Sách ảnh / Truyện tranh",
+                description = "Bộ sách ảnh gồm ${chapters.size} chương ($totalPages trang ảnh).",
+                language = "vi",
+                coverBytes = coverBytes,
+                chapters = chapters
+            ),
+            category = "Sách ảnh / Truyện tranh",
+            sourceType = resolvedSourceType,
+            sourceRef = treeUri.toString(),
+            localFilePath = persistedLocalPath
+        )
+    }
+
+    private fun readSmallImageBytes(uri: Uri): ByteArray? = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val bytes = input.readBytes()
+            if (bytes.size in 1..(2 * 1024 * 1024)) bytes else null
+        }
+    }.getOrNull()
 
     suspend fun importFolderUri(treeUri: Uri): Int = withContext(Dispatchers.IO) {
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext 0
@@ -141,14 +304,14 @@ class BookRepository(
         val queue = ArrayDeque<DocumentFile>()
         queue.add(root)
 
-        while (queue.isNotEmpty() && importedCount < 100) {
+        while (queue.isNotEmpty() && importedCount < 300) {
             val current = queue.removeFirst()
             for (child in current.listFiles()) {
                 if (child.isDirectory) {
                     queue.add(child)
                 } else if (child.isFile) {
                     val name = child.name.orEmpty().lowercase()
-                    if (name.endsWith(".epub") || name.endsWith(".pdf") || name.endsWith(".txt")) {
+                    if (name.endsWith(".epub") || name.endsWith(".pdf") || name.endsWith(".txt") || name.endsWith(".cbz")) {
                         runCatching {
                             importLocalUri(child.uri)
                             importedCount++
@@ -263,7 +426,7 @@ class BookRepository(
         }
         book?.localFilePath?.let { path ->
             if (path.startsWith(context.filesDir.absolutePath)) {
-                runCatching { File(path).delete() }
+                runCatching { File(path).deleteRecursively() }
             }
         }
         bookDao.deleteBookById(bookId)

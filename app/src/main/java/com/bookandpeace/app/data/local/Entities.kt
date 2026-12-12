@@ -9,10 +9,15 @@ object BookSourceType {
     const val LOCAL_EPUB = "LOCAL_EPUB"
     const val LOCAL_PDF = "LOCAL_PDF"
     const val LOCAL_TXT = "LOCAL_TXT"
+    const val LOCAL_CBZ = "LOCAL_CBZ"
+    const val LOCAL_COMIC_FOLDER = "LOCAL_COMIC_FOLDER"
     const val WIKISOURCE = "WIKISOURCE"
     const val GUTENBERG = "GUTENBERG"
     const val OPDS = "OPDS"
     const val BUILTIN = "BUILTIN"
+
+    fun isComic(sourceType: String?): Boolean =
+        sourceType == LOCAL_CBZ || sourceType == LOCAL_COMIC_FOLDER
 }
 
 object StoryStyleMode {

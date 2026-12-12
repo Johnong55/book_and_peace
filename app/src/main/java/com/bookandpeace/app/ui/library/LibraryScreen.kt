@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -115,6 +116,21 @@ fun LibraryScreen(
                 isImporting = true
                 runCatching { container.bookRepository.importFolderUri(treeUri) }
                     .onSuccess { count -> snackbarHostState.showSnackbar("Đã nhập $count cuốn sách!") }
+                    .onFailure { snackbarHostState.showSnackbar("Lỗi: ${it.localizedMessage}") }
+                isImporting = false
+            }
+        }
+    }
+
+    val comicFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri: Uri? ->
+        if (treeUri != null) {
+            scope.launch {
+                isImporting = true
+                runCatching { container.bookRepository.importComicFolderUri(treeUri) }
+                    .onSuccess { bookId ->
+                        snackbarHostState.showSnackbar("Đã nhập bộ Sách Ảnh / Truyện Tranh!")
+                        onOpenReader(bookId)
+                    }
                     .onFailure { snackbarHostState.showSnackbar("Lỗi: ${it.localizedMessage}") }
                 isImporting = false
             }
@@ -298,17 +314,28 @@ fun LibraryScreen(
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Nhập sách từ điện thoại", style = MaterialTheme.typography.titleLarge)
+                Text("Nhập sách & Sách ảnh từ điện thoại", style = MaterialTheme.typography.titleLarge)
                 Button(
                     onClick = {
                         showImportSheet = false
-                        filePicker.launch(arrayOf("application/epub+zip", "application/pdf", "text/plain", "*/*"))
+                        filePicker.launch(arrayOf("application/epub+zip", "application/pdf", "application/vnd.comicbook+zip", "application/x-cbz", "text/plain", "*/*"))
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Default.UploadFile, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Chọn file (.epub, .pdf, .txt)")
+                    Text("Chọn file (.epub, .pdf, .cbz, .txt)")
+                }
+                FilledTonalButton(
+                    onClick = {
+                        showImportSheet = false
+                        comicFolderPicker.launch(null)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.PhotoLibrary, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Nhập bộ Sách Ảnh / Truyện Tranh (Thư mục)")
                 }
                 FilledTonalButton(
                     onClick = {
@@ -319,7 +346,7 @@ fun LibraryScreen(
                 ) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text("Quét cả thư mục sách")
+                    Text("Quét thư mục nhiều cuốn (.epub, .pdf, .cbz)")
                 }
                 FilledTonalButton(
                     onClick = {
@@ -335,7 +362,7 @@ fun LibraryScreen(
                     Text("Nhập từ Link Google Drive / URL (.epub, .pdf)")
                 }
                 Text(
-                    "Mẹo: Khi tải file EPUB/PDF từ Google Drive hoặc trình duyệt, bạn chỉ cần bấm vào file rồi chọn \"Mở bằng Book & Peace\" là app tự nhập ngay!",
+                    "Mẹo Sách Ảnh: Chọn thư mục gốc chứa các thư mục con từng chương (Chap 1, Chap 2, ...) hoặc nhiều file .cbz để gom thành 1 bộ đọc mượt cả 2 chế độ Bấm phải & Lướt dọc Webtoon!",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

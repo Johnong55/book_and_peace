@@ -80,7 +80,9 @@ data class AppSettings(
     val blueLightWarmth: Float = 0.08f,
     val screenDimmer: Float = 0f,
     val eyeRestReminderEnabled: Boolean = true,
-    val playbackSpeed: Float = 1.0f
+    val playbackSpeed: Float = 1.0f,
+    val comicSeamlessStrip: Boolean = true,
+    val comicRtlSwipe: Boolean = false
 ) {
     val hasGeminiKey: Boolean
         get() = geminiApiKey.isNotBlank()
@@ -116,6 +118,8 @@ class UserPreferences(private val context: Context) {
         val SCREEN_DIMMER = floatPreferencesKey("screen_dimmer")
         val EYE_REST_REMINDER = booleanPreferencesKey("eye_rest_reminder")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
+        val COMIC_SEAMLESS_STRIP = booleanPreferencesKey("comic_seamless_strip")
+        val COMIC_RTL_SWIPE = booleanPreferencesKey("comic_rtl_swipe")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -156,7 +160,9 @@ class UserPreferences(private val context: Context) {
             blueLightWarmth = prefs[Keys.BLUE_LIGHT_WARMTH] ?: 0.08f,
             screenDimmer = prefs[Keys.SCREEN_DIMMER] ?: 0f,
             eyeRestReminderEnabled = prefs[Keys.EYE_REST_REMINDER] ?: true,
-            playbackSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f
+            playbackSpeed = prefs[Keys.PLAYBACK_SPEED] ?: 1.0f,
+            comicSeamlessStrip = prefs[Keys.COMIC_SEAMLESS_STRIP] ?: true,
+            comicRtlSwipe = prefs[Keys.COMIC_RTL_SWIPE] ?: false
         )
     }
 
@@ -249,5 +255,13 @@ class UserPreferences(private val context: Context) {
 
     suspend fun setPlaybackSpeed(speed: Float) {
         context.dataStore.edit { it[Keys.PLAYBACK_SPEED] = speed.coerceIn(0.6f, 2.25f) }
+    }
+
+    suspend fun setComicSeamlessStrip(seamless: Boolean) {
+        context.dataStore.edit { it[Keys.COMIC_SEAMLESS_STRIP] = seamless }
+    }
+
+    suspend fun setComicRtlSwipe(rtl: Boolean) {
+        context.dataStore.edit { it[Keys.COMIC_RTL_SWIPE] = rtl }
     }
 }
